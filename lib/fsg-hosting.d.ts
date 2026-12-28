@@ -15,6 +15,7 @@ export const OPTIMISM_HOSTING: {
   cloudFrontComment: string;
   noNetlifyDeployPreviews: boolean;
   noLongLivedAccessKeys: boolean;
+  reuseExistingDataPlane: boolean;
 };
 
 export function planOptimismHosting(opts?: {

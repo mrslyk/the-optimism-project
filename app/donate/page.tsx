@@ -17,7 +17,13 @@ const presets = [
 
 export default function DonatePage() {
   const custom = process.env.NEXT_PUBLIC_DONATE_URL;
-  const marketplace = process.env.NEXT_PUBLIC_FSG_CHECKOUT === "1" || process.env.FSG_STRIPE_PROJECT_ACCOUNT || process.env.STRIPE_SECRET_KEY;
+  // AWS production builds set NEXT_PUBLIC_FSG_CHECKOUT=1 so donation buttons call /api/checkout.
+  // Existing Payment Link hrefs stay available until that replacement is deployed.
+  const marketplace =
+    process.env.NEXT_PUBLIC_FSG_CHECKOUT === "1" ||
+    Boolean(process.env.FSG_STRIPE_PROJECT_ACCOUNT) ||
+    Boolean(process.env.STRIPE_SECRET_KEY) ||
+    process.env.FSG_HOSTING === "aws-production";
   const live = Boolean(custom || marketplace || presets.some(([, , url]) => url));
 
   return (

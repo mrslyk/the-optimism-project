@@ -3,6 +3,7 @@
  * Production target: AWS us-west-2 — private S3, CloudFront, Lambda, API Gateway.
  * Credentials live in Secrets Manager; Lambda uses role credentials (no long-lived IAM user keys).
  * Slyk tenant: optimism.slyk.io (slug `optimism`), owned by tim@slyk.io.
+ * AWS project slug: optimism-project (store/registry/role).
  */
 import {
   createFsg,
@@ -12,12 +13,12 @@ import {
 } from './fsg/index.js';
 
 export const MAIN_TENANT: string = KIT_MAIN || 'main';
-export const OPTIMISM_PROJECT = 'optimism';
+export const OPTIMISM_PROJECT = 'optimism-project';
 export const OPTIMISM_SLYK_DOMAIN = 'optimism';
-export const OPTIMISM_RUNTIME_ROLE = 'fsg-optimism-runtime';
-export const OPTIMISM_S3_BUCKET = 'dfx-543135316866-optimism-store';
-export const OPTIMISM_DDB_TABLE = 'dfx-543135316866-optimism-registry';
-export const OPTIMISM_SITE_BUCKET = 'dfx-543135316866-optimism-site';
+export const OPTIMISM_RUNTIME_ROLE = 'fsg-optimism-project-runtime';
+export const OPTIMISM_S3_BUCKET = 'dfx-543135316866-optimism-project-store';
+export const OPTIMISM_DDB_TABLE = 'dfx-543135316866-optimism-project-registry';
+export const OPTIMISM_SITE_BUCKET = 'dfx-543135316866-optimism-project-site';
 
 export class HttpError extends Error {
   status: number;
@@ -124,9 +125,18 @@ export async function requireAdmin(req: Request) {
   return fsg;
 }
 
+/**
+ * Public origin for checkout return URLs.
+ * On AWS, prefer the deployed CloudFront domain — never optimism.slyk.io for returns.
+ */
 export function siteOrigin(req?: Request) {
   if (process.env.NEXT_PUBLIC_SITE_URL) return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, '');
+  const cf = process.env.FSG_CLOUDFRONT_DOMAIN || process.env.CLOUDFRONT_DOMAIN;
+  if (cf) {
+    const host = String(cf).replace(/^https?:\/\//, '').replace(/\/$/, '');
+    return `https://${host}`;
+  }
   if (process.env.URL) return String(process.env.URL).replace(/\/$/, '');
   if (req) return new URL(req.url).origin;
-  return 'https://optimism.slyk.io';
+  return 'https://optimism-project.netlify.app';
 }

@@ -137,10 +137,10 @@ function fakeSlyk() {
 
 /** Injected AWS SDK clients — never open real AWS from tests. */
 function fakeAwsClients({
-  existingBuckets = ['dfx-543135316866-optimism-store'],
-  existingTables = ['dfx-543135316866-optimism-registry'],
-  existingUsers = ['dfx-product-optimism'],
-  existingRoles = ['fsg-optimism-runtime'],
+  existingBuckets = ['dfx-543135316866-optimism-project-store'],
+  existingTables = ['dfx-543135316866-optimism-project-registry'],
+  existingUsers = ['dfx-product-optimism-project'],
+  existingRoles = ['fsg-optimism-project-runtime'],
 } = {}) {
   const buckets = new Set(existingBuckets);
   const tables = new Set(existingTables);
@@ -237,8 +237,8 @@ function fakeAwsClients({
 }
 
 const ENV = {
-  FSG_PROJECT: 'optimism',
-  FSG_LAUNCHER: 'optimism',
+  FSG_PROJECT: 'optimism-project',
+  FSG_LAUNCHER: 'optimism-project',
   FSG_HOSTING: 'test',
   FSG_STORE: 'memory',
   FSG_SLYK_DOMAIN_SLUG: 'optimism',
@@ -248,8 +248,8 @@ const ENV = {
   FSG_MAILER_URL: 'https://mailer.test',
   FSG_MAILER_TOKEN: 'mailer-test-token',
   FSG_MAILER_FROM_EMAIL: 'hello@optimism.test',
-  FSG_S3_BUCKET: 'dfx-543135316866-optimism-store',
-  FSG_DDB_TABLE: 'dfx-543135316866-optimism-registry',
+  FSG_S3_BUCKET: 'dfx-543135316866-optimism-project-store',
+  FSG_DDB_TABLE: 'dfx-543135316866-optimism-project-registry',
   FSG_AWS_REGION: 'us-west-2',
   FSG_PROVISION_DRY_RUN: '0',
   FSG_STRIPE_DRY_RUN: '0',
@@ -280,7 +280,7 @@ test('vendored kit pin is fsg-kit 727360f or documented', () => {
 });
 
 test('Optimism defaults to SlykPay marketplace under FSG with unset fee = 0', () => {
-  const c = loadConfig({ FSG_PROJECT: 'optimism', FSG_SLYK_DOMAIN_SLUG: 'optimism' });
+  const c = loadConfig({ FSG_PROJECT: 'optimism-project', FSG_SLYK_DOMAIN_SLUG: 'optimism' });
   assert.equal(c.stripe.platformAccountId, SLYKPAY_PLATFORM_ACCOUNT);
   assert.equal(c.stripe.chargeMode, 'marketplace');
   assert.equal(c.stripe.platformFeeBps, PLATFORM_FEE_BPS_WHEN_UNSET);
@@ -290,29 +290,37 @@ test('Optimism defaults to SlykPay marketplace under FSG with unset fee = 0', ()
   assert.equal(c.aws.region, 'us-west-2');
 });
 
-test('AWS catalog resolves Optimism store/registry/site names', () => {
-  const plan = resolveAwsResources({ project: 'optimism' });
-  assert.equal(plan.bucket, 'dfx-543135316866-optimism-store');
-  assert.equal(plan.table, 'dfx-543135316866-optimism-registry');
+test('AWS catalog resolves optimism-project store/registry/role (Slyk stays optimism)', () => {
+  const plan = resolveAwsResources({ project: 'optimism-project' });
+  assert.equal(plan.bucket, 'dfx-543135316866-optimism-project-store');
+  assert.equal(plan.table, 'dfx-543135316866-optimism-project-registry');
   assert.equal(plan.region, 'us-west-2');
-  assert.equal(plan.known.runtimeRole, 'fsg-optimism-runtime');
+  assert.equal(plan.runtimeRole, 'fsg-optimism-project-runtime');
+  assert.equal(plan.known.runtimeRole, 'fsg-optimism-project-runtime');
   assert.equal(plan.known.slykDomain, 'optimism');
+  const alias = resolveAwsResources({ project: 'optimism' });
+  assert.equal(alias.bucket, plan.bucket);
+  assert.equal(alias.table, plan.table);
+  assert.equal(alias.runtimeRole, plan.runtimeRole);
 });
 
 test('HTTPS hosting plan covers private S3, CloudFront, Lambda, API Gateway, Secrets Manager', () => {
   const plan = planOptimismHosting({ dryRun: true });
   assert.equal(plan.ok, true);
   assert.equal(plan.dryRun, true);
+  assert.equal(plan.project, 'optimism-project');
   assert.equal(plan.slyk.domain, 'optimism');
   assert.equal(plan.slyk.origin, 'https://optimism.slyk.io');
   assert.equal(plan.slyk.sendInvite, false);
   assert.equal(plan.aws.dataBucket, OPTIMISM_HOSTING.dataBucket);
   assert.equal(plan.aws.siteBucket, OPTIMISM_HOSTING.siteBucket);
-  assert.equal(plan.aws.runtimeRole, 'fsg-optimism-runtime');
+  assert.equal(plan.aws.runtimeRole, 'fsg-optimism-project-runtime');
   assert.equal(plan.https.cloudFront.viewerProtocolPolicy, 'redirect-to-https');
+  assert.equal(plan.https.cloudFront.customErrorResponses, 'none');
   assert.ok(plan.https.cloudFront.origins.some((o) => o.type === 's3-oac'));
   assert.ok(plan.https.cloudFront.origins.some((o) => o.type === 'http-api'));
-  assert.equal(plan.https.secretsManager.name, 'fsg/optimism/runtime');
+  assert.equal(plan.https.lambda.runtime, 'nodejs22.x');
+  assert.equal(plan.https.secretsManager.name, 'fsg/optimism-project/runtime');
   assert.equal(plan.features.slykRaise, 'Requires approval');
   assert.equal(plan.features.rewardCoinsRedeemable, false);
   assert.equal(plan.features.netlifyDeployPreviews, false);
@@ -323,7 +331,7 @@ test('production rejects test Stripe keys and memory store', async () => {
   await assert.rejects(
     createFsg({
       env: {
-        FSG_PROJECT: 'optimism',
+        FSG_PROJECT: 'optimism-project',
         NODE_ENV: 'production',
         FSG_HOSTING: 'aws-production',
         STRIPE_SECRET_KEY: 'sk_test_x',
@@ -338,11 +346,11 @@ test('production rejects test Stripe keys and memory store', async () => {
 
 test('production with instance role does not require long-lived access keys', () => {
   const c = loadConfig({
-    FSG_PROJECT: 'optimism',
+    FSG_PROJECT: 'optimism-project',
     FSG_AWS_USE_INSTANCE_ROLE: '1',
-    FSG_S3_BUCKET: 'dfx-543135316866-optimism-store',
-    FSG_DDB_TABLE: 'dfx-543135316866-optimism-registry',
-    AWS_LAMBDA_FUNCTION_NAME: 'optimism-fsg-api',
+    FSG_S3_BUCKET: 'dfx-543135316866-optimism-project-store',
+    FSG_DDB_TABLE: 'dfx-543135316866-optimism-project-registry',
+    AWS_LAMBDA_FUNCTION_NAME: 'optimism-project-app',
   });
   assert.equal(c.aws.useInstanceRole, true);
   assert.equal(c.aws.accessKeyId, '');
@@ -362,9 +370,9 @@ test('marketplace donation charges platform (no destination) and works without E
   const donation = stripe.calls.sessions[0];
   assert.equal(donation.submit_type, 'donate');
   assert.equal(donation.payment_intent_data.transfer_data, undefined);
-  assert.equal(donation.metadata.fsg_project, 'optimism');
+  assert.equal(donation.metadata.fsg_project, 'optimism-project');
   assert.equal(donation.metadata.fsg_tenant, MAIN_TENANT);
-  assert.equal(donation.metadata.fsg_launcher, 'optimism');
+  assert.equal(donation.metadata.fsg_launcher, 'optimism-project');
   assert.equal(donation.metadata.fsg_platform_account, SLYKPAY_PLATFORM_ACCOUNT);
   assert.equal(donation.metadata.fsg_charge_mode, 'marketplace');
   assert.equal((await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_test_1')).routedTo, 'platform');
@@ -388,10 +396,10 @@ test('paid marketplace purchase transfers remainder when Express is ready', asyn
   assert.equal(stripe.calls.sessions[0].metadata.fsg_transfer_cents, '9500');
 
   const meta = {
-    fsg_project: 'optimism',
+    fsg_project: 'optimism-project',
     fsg_tenant: MAIN_TENANT,
     fsg_kind: 'purchase',
-    fsg_launcher: 'optimism',
+    fsg_launcher: 'optimism-project',
     fsg_project_account: 'acct_optimism',
     fsg_platform_fee_cents: '500',
     fsg_transfer_cents: '9500',
@@ -441,15 +449,15 @@ test('Slyk provision dry-run plans optimism tenant owned by tim@slyk.io without 
   const plan = await fsg.provision.provisionProject({
     dryRun: true,
     businessName: 'The Optimism Project',
-    existingBuckets: ['dfx-543135316866-optimism-store'],
-    existingTables: ['dfx-543135316866-optimism-registry'],
+    existingBuckets: ['dfx-543135316866-optimism-project-store'],
+    existingTables: ['dfx-543135316866-optimism-project-registry'],
   });
   assert.equal(plan.dryRun, true);
   assert.equal(plan.ok, true);
   assert.equal(plan.ownerEmail, 'tim@slyk.io');
-  assert.equal(plan.project, 'optimism');
-  assert.equal(plan.aws.bucket, 'dfx-543135316866-optimism-store');
-  assert.equal(plan.aws.table, 'dfx-543135316866-optimism-registry');
+  assert.equal(plan.project, 'optimism-project');
+  assert.equal(plan.aws.bucket, 'dfx-543135316866-optimism-project-store');
+  assert.equal(plan.aws.table, 'dfx-543135316866-optimism-project-registry');
   assert.equal(plan.fees.whenUnsetBps, 0);
   assert.equal(plan.fees.provisionPackBps, 500);
   assert.equal(plan.features.slykRaise, 'Requires approval');
@@ -464,14 +472,14 @@ test('real create-or-reuse provision (fakes) binds Optimism Express and reuses A
   const result = await fsg.provision.provisionProject({
     dryRun: false,
     businessName: 'The Optimism Project',
-    existingBuckets: ['dfx-543135316866-optimism-store'],
-    existingTables: ['dfx-543135316866-optimism-registry'],
+    existingBuckets: ['dfx-543135316866-optimism-project-store'],
+    existingTables: ['dfx-543135316866-optimism-project-registry'],
   });
   assert.equal(result.ok, true);
   assert.equal(result.dryRun, false);
-  assert.equal(result.aws.bucket, 'dfx-543135316866-optimism-store');
-  assert.equal(result.aws.table, 'dfx-543135316866-optimism-registry');
-  assert.equal(result.aws.roleName, 'fsg-optimism-runtime');
+  assert.equal(result.aws.bucket, 'dfx-543135316866-optimism-project-store');
+  assert.equal(result.aws.table, 'dfx-543135316866-optimism-project-registry');
+  assert.equal(result.aws.roleName, 'fsg-optimism-project-runtime');
   assert.equal(result.aws.steps.s3.reused, true);
   assert.equal(result.aws.steps.dynamodb.reused, true);
   assert.equal(result.stripe.stripeAccountId, 'acct_1');
@@ -526,7 +534,7 @@ test('production live configuration missing fails closed', async () => {
   await assert.rejects(
     createFsg({
       env: {
-        FSG_PROJECT: 'optimism',
+        FSG_PROJECT: 'optimism-project',
         NODE_ENV: 'production',
         FSG_HOSTING: 'aws-production',
         FSG_STORE: 'aws',
@@ -545,13 +553,21 @@ test('Netlify Deploy Previews are ignored in netlify.toml', () => {
   assert.match(toml, /ignore\s*=\s*"exit 0"/);
 });
 
-test('AWS template declares CloudFront, Secrets Manager, and no access-key parameters', () => {
+test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.x', () => {
   const yaml = readFileSync(join(ROOT, 'infra/aws/template.yaml'), 'utf8');
   assert.match(yaml, /AWS::CloudFront::Distribution/);
   assert.match(yaml, /AWS::SecretsManager::Secret/);
   assert.match(yaml, /AWS::Serverless::Function/);
-  assert.match(yaml, /fsg-optimism-runtime/);
-  assert.match(yaml, /dfx-543135316866-optimism-site/);
+  assert.match(yaml, /nodejs22\.x/);
+  assert.match(yaml, /fsg-optimism-project-runtime/);
+  assert.match(yaml, /dfx-543135316866-optimism-project-store/);
+  assert.match(yaml, /dfx-543135316866-optimism-project-registry/);
+  assert.match(yaml, /dfx-543135316866-optimism-project-site/);
+  assert.match(yaml, /FSG_SLYK_DOMAIN_SLUG: optimism/);
+  assert.match(yaml, /NEXT_PUBLIC_FSG_CHECKOUT: '1'/);
   assert.match(yaml, /FSG_AWS_USE_INSTANCE_ROLE/);
+  assert.doesNotMatch(yaml, /BucketName: dfx-543135316866-optimism-project-store/);
+  assert.doesNotMatch(yaml, /TableName: dfx-543135316866-optimism-project-registry/);
+  assert.doesNotMatch(yaml, /ErrorCode:\s*403[\s\S]*ResponseCode:\s*200/);
   assert.doesNotMatch(yaml, /FsgAwsAccessKeyId|FSG_AWS_ACCESS_KEY_ID:\s*!Ref/);
 });

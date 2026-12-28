@@ -1,11 +1,11 @@
 /**
- * AWS Lambda entry for The Optimism Project FSG endpoints (us-west-2).
- * Runtime role: fsg-optimism-runtime (no long-lived access keys).
- * Secrets: Secrets Manager secret fsg/optimism/runtime (or FSG_SECRETS_ARN).
- * Store: dfx-543135316866-optimism-store / dfx-543135316866-optimism-registry
- * Site: private S3 + CloudFront (see infra/aws/template.yaml).
+ * Legacy FSG-only Lambda entry (kept for local kit route tests).
+ * Production AWS hosting uses Next.js standalone + Lambda Web Adapter
+ * (see infra/aws/template.yaml Handler run.sh and scripts/deploy-aws.mjs).
  *
- * Do not wire Netlify Deploy Previews to this runtime.
+ * Runtime role: fsg-optimism-project-runtime (no long-lived access keys).
+ * Store: dfx-543135316866-optimism-project-store / dfx-543135316866-optimism-project-registry
+ * Slyk: optimism.slyk.io
  */
 import { createFsg } from '../../lib/fsg/index.js';
 
@@ -39,15 +39,15 @@ async function getFsg() {
       return createFsg({
         env: {
           ...process.env,
-          FSG_PROJECT: process.env.FSG_PROJECT || 'optimism',
-          FSG_LAUNCHER: process.env.FSG_LAUNCHER || 'optimism',
+          FSG_PROJECT: process.env.FSG_PROJECT || 'optimism-project',
+          FSG_LAUNCHER: process.env.FSG_LAUNCHER || 'optimism-project',
           FSG_HOSTING: process.env.FSG_HOSTING || 'aws-production',
           FSG_STORE: process.env.FSG_STORE || 'aws',
           FSG_AWS_USE_INSTANCE_ROLE: process.env.FSG_AWS_USE_INSTANCE_ROLE || '1',
           FSG_SLYK_DOMAIN_SLUG: process.env.FSG_SLYK_DOMAIN_SLUG || 'optimism',
-          FSG_S3_BUCKET: process.env.FSG_S3_BUCKET || 'dfx-543135316866-optimism-store',
-          FSG_DDB_TABLE: process.env.FSG_DDB_TABLE || 'dfx-543135316866-optimism-registry',
-          FSG_SITE_BUCKET: process.env.FSG_SITE_BUCKET || 'dfx-543135316866-optimism-site',
+          FSG_S3_BUCKET: process.env.FSG_S3_BUCKET || 'dfx-543135316866-optimism-project-store',
+          FSG_DDB_TABLE: process.env.FSG_DDB_TABLE || 'dfx-543135316866-optimism-project-registry',
+          FSG_SITE_BUCKET: process.env.FSG_SITE_BUCKET || 'dfx-543135316866-optimism-project-site',
           FSG_AWS_REGION: process.env.FSG_AWS_REGION || 'us-west-2',
           FSG_STRIPE_PLATFORM_ACCOUNT: process.env.FSG_STRIPE_PLATFORM_ACCOUNT || 'acct_1FUya9IaVtodKh2s',
           FSG_STRIPE_PROVIDER: process.env.FSG_STRIPE_PROVIDER || 'slykpay',
