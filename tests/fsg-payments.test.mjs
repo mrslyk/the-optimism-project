@@ -25,6 +25,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
+function transferCreates(stripe) {
+  return (stripe.calls.transfers || []).filter((c) => !c.action && c.p);
+}
+
 function fakeStripe({
   failTransfers = false,
   retrievePayoutsEnabled = true,
@@ -45,9 +49,11 @@ function fakeStripe({
     { id: 'we_shared_fail', url: 'https://api.slyk.io/callbacks/stripe/payment/fail', enabled_events: ['payment_intent.payment_failed'] },
   ];
   const accountsById = new Map();
+  const transferRecords = [];
   return {
     calls,
     accountsById,
+    transferRecords,
     checkout: {
       sessions: {
         create: async (p) => {
@@ -88,10 +94,40 @@ function fakeStripe({
       create: async (p, opts) => {
         calls.transfers.push({ p, opts });
         if (failTransfers) throw new Error('insufficient platform balance');
-        return { id: `tr_${calls.transfers.length}` };
+        // Honor idempotency — same key returns the same transfer (crash recovery).
+        if (opts?.idempotencyKey) {
+          const prior = transferRecords.find((t) => t._idempotencyKey === opts.idempotencyKey);
+          if (prior) return prior;
+        }
+        const created = {
+          id: `tr_${transferRecords.length + 1}`,
+          amount: p.amount,
+          currency: p.currency,
+          destination: p.destination,
+          transfer_group: p.transfer_group,
+          metadata: p.metadata || {},
+          reversed: false,
+          amount_reversed: 0,
+          _idempotencyKey: opts?.idempotencyKey || null,
+        };
+        transferRecords.push(created);
+        return created;
+      },
+      list: async (params = {}) => {
+        calls.transfers.push({ action: 'list', ...params });
+        const data = transferRecords.filter((t) => {
+          if (params.transfer_group && t.transfer_group !== params.transfer_group) return false;
+          return true;
+        });
+        return { data };
       },
       createReversal: async (id, p, opts) => {
         calls.reversals.push({ id, p, opts });
+        const tr = transferRecords.find((t) => t.id === id);
+        if (tr) {
+          tr.reversed = true;
+          tr.amount_reversed = tr.amount;
+        }
         return { id: `trr_${calls.reversals.length}` };
       },
     },
@@ -467,9 +503,9 @@ test('paid marketplace purchase transfers remainder when Express is ready', asyn
     },
   });
   assert.equal(result.action, 'payment_recorded');
-  assert.equal(stripe.calls.transfers.length, 1);
-  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_optimism');
-  assert.equal(stripe.calls.transfers[0].p.amount, 9500);
+  assert.equal(transferCreates(stripe).length, 1);
+  assert.equal(transferCreates(stripe)[0].p.destination, 'acct_optimism');
+  assert.equal(transferCreates(stripe)[0].p.amount, 9500);
 });
 
 test('account.updated settles transferPending payments once Express is payouts-ready', async () => {
@@ -508,9 +544,9 @@ test('account.updated settles transferPending payments once Express is payouts-r
   assert.equal(result.action, 'project_account_updated');
   assert.equal(result.settled?.length, 1);
   assert.equal(result.settled[0].sessionId, 'cs_pending_1');
-  assert.equal(stripe.calls.transfers.length, 1);
-  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_new_optimism');
-  assert.equal(stripe.calls.transfers[0].p.amount, 1900);
+  assert.equal(transferCreates(stripe).length, 1);
+  assert.equal(transferCreates(stripe)[0].p.destination, 'acct_new_optimism');
+  assert.equal(transferCreates(stripe)[0].p.amount, 1900);
 
   // Idempotent: second account.updated must not create another transfer.
   const again = await fsg.payments.handleEvent({
@@ -528,7 +564,7 @@ test('account.updated settles transferPending payments once Express is payouts-r
   });
   assert.equal(again.action, 'project_account_updated');
   assert.equal(again.settled?.length || 0, 0);
-  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(transferCreates(stripe).length, 1);
 
   const payment = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_pending_1');
   assert.equal(payment.transferPending, false);
@@ -581,8 +617,8 @@ test('periodic settlePendingTransfers skips refunded and disputed payments', asy
   const result = await fsg.payments.settlePendingTransfers();
   assert.equal(result.settled.length, 1);
   assert.equal(result.settled[0].sessionId, 'cs_ok');
-  assert.equal(stripe.calls.transfers.length, 1);
-  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_ready');
+  assert.equal(transferCreates(stripe).length, 1);
+  assert.equal(transferCreates(stripe)[0].p.destination, 'acct_ready');
 });
 
 test('runPeriodicSettlement syncs Express readiness from Stripe without stored payoutsEnabled', async () => {
@@ -691,7 +727,7 @@ test('settlement race with dispute reverses the transfer via conditional commit'
 
   const settled = await fsg.payments.settlePendingTransfers('acct_race');
   assert.equal(settled.settled.length, 0);
-  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(transferCreates(stripe).length, 1);
   assert.equal(stripe.calls.reversals.length >= 1, true);
   const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_race');
   assert.equal(pay.status, 'disputed');
@@ -731,6 +767,139 @@ test('charge.dispute.created blocks pending settlement and reverses existing tra
   assert.equal(pay.status, 'disputed');
   assert.equal(pay.transferPending, false);
   assert.equal(pay.settlementBlocked, true);
+});
+
+test('refund recovers transfer by transfer_group when transferId was never stored', async () => {
+  const stripe = fakeStripe();
+  const { fsg } = await kit({ stripe });
+  // Simulate settle crash: Stripe has the transfer, DDB row does not.
+  stripe.transferRecords.push({
+    id: 'tr_orphan',
+    amount: 1900,
+    currency: 'usd',
+    destination: 'acct_x',
+    transfer_group: 'cs_orphan',
+    metadata: { fsg_project: 'optimism-project', fsg_session: 'cs_orphan' },
+    reversed: false,
+    amount_reversed: 0,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_orphan', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferPending: true,
+    settling: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_orphan',
+  });
+
+  const result = await fsg.payments.handleEvent({
+    id: 'evt_refund_orphan',
+    type: 'charge.refunded',
+    created: 1_790_000_500,
+    data: {
+      object: {
+        id: 'ch_orphan',
+        amount: 2000,
+        amount_refunded: 2000,
+        payment_intent: 'pi_orphan',
+        metadata: { fsg_project: 'optimism-project', fsg_tenant: MAIN_TENANT },
+      },
+    },
+  });
+  assert.equal(result.action, 'charge_refunded');
+  assert.equal(result.transferReversal?.transferId, 'tr_orphan');
+  assert.equal(result.transferReversal?.recovered, true);
+  assert.equal(stripe.calls.reversals.length, 1);
+  assert.equal(stripe.calls.reversals[0].id, 'tr_orphan');
+  const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_orphan');
+  assert.equal(pay.status, 'refunded');
+  assert.equal(pay.transferId, 'tr_orphan');
+  assert.equal(pay.transferReversed, true);
+});
+
+test('scheduled reconcile reverses orphaned transfer on refunded payment without transferId', async () => {
+  const stripe = fakeStripe({ retrievePayoutsEnabled: true });
+  const { fsg } = await kit({
+    env: { ...ENV, FSG_CLOUDFRONT_DOMAIN: 'd123.cloudfront.net' },
+    stripe,
+  });
+  stripe.transferRecords.push({
+    id: 'tr_sched',
+    amount: 950,
+    currency: 'usd',
+    destination: 'acct_sched',
+    transfer_group: 'cs_sched',
+    metadata: { fsg_project: 'optimism-project', fsg_session: 'cs_sched' },
+    reversed: false,
+    amount_reversed: 0,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_sched',
+    payoutsEnabled: false,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_sched', {
+    status: 'refunded',
+    kind: 'donation',
+    amountCents: 1000,
+    currency: 'usd',
+    platformFeeCents: 50,
+    transferPending: false,
+    settlementBlocked: true,
+    refundedCents: 1000,
+    paymentIntent: 'pi_sched',
+  });
+
+  const result = await fsg.payments.reconcileInterruptedTransfers();
+  assert.equal(result.length, 1);
+  assert.equal(result[0].action, 'reversed');
+  assert.equal(result[0].transferId, 'tr_sched');
+  assert.equal(result[0].recovered, true);
+  assert.equal(stripe.calls.reversals[0].id, 'tr_sched');
+  const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_sched');
+  assert.equal(pay.transferId, 'tr_sched');
+  assert.equal(pay.transferReversed, true);
+});
+
+test('settle adopts orphaned Stripe transfer instead of creating a duplicate', async () => {
+  const stripe = fakeStripe({ retrievePayoutsEnabled: true });
+  const { fsg } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' }, stripe });
+  stripe.transferRecords.push({
+    id: 'tr_adopt',
+    amount: 1900,
+    currency: 'usd',
+    destination: 'acct_adopt',
+    transfer_group: 'cs_adopt',
+    metadata: { fsg_project: 'optimism-project', fsg_session: 'cs_adopt' },
+    reversed: false,
+    amount_reversed: 0,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_adopt',
+    payoutsEnabled: true,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_adopt', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferPending: true,
+    settling: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_adopt',
+  });
+
+  const result = await fsg.payments.settlePendingTransfers('acct_adopt');
+  assert.equal(result.settled.length, 1);
+  assert.equal(result.settled[0].transferId, 'tr_adopt');
+  assert.equal(stripe.calls.transfers.filter((c) => !c.action).length, 0);
+  const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_adopt');
+  assert.equal(pay.transferId, 'tr_adopt');
+  assert.equal(pay.transferPending, false);
+  assert.equal(pay.routedTo, 'project');
 });
 
 test('person Express account can be reused across tenants', async () => {
@@ -873,6 +1042,11 @@ test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.
   assert.match(yaml, /optimism-project-settle/);
   assert.match(yaml, /settle-handler\.handler/);
   assert.match(yaml, /rate\(15 minutes\)/);
+  // Settle Lambda must receive CloudFront domain for deferred Connect webhook creation.
+  assert.match(
+    yaml,
+    /FunctionName: optimism-project-settle[\s\S]*FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride/,
+  );
   assert.match(yaml, /nodejs22\.x/);
   assert.match(yaml, /fsg-optimism-project-runtime/);
   assert.match(yaml, /dfx-543135316866-optimism-project-store/);
