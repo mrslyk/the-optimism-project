@@ -1,13 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 import { Footer, Header } from "../site-chrome";
 
-export default function SignInPage() {
+function SignInForm() {
   const router = useRouter();
-  const [mode, setMode] = useState<"sign-in" | "sign-up">("sign-in");
+  const search = useSearchParams();
+  const referral = search.get("referral") || search.get("code") || "";
+  const childProject = search.get("child") || search.get("childProject") || "";
+  const [mode, setMode] = useState<"sign-in" | "sign-up">(referral ? "sign-up" : "sign-in");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -18,11 +21,13 @@ export default function SignInPage() {
     setBusy(true);
     setError(null);
     const data = new FormData(form);
-    const payload = {
+    const payload: Record<string, string> = {
       email: String(data.get("email") || ""),
       password: String(data.get("password") || ""),
       name: String(data.get("name") || ""),
     };
+    if (mode === "sign-up" && referral) payload.referral = referral;
+    if (mode === "sign-up" && childProject) payload.childProject = childProject;
     const path = mode === "sign-in" ? "/api/auth/login" : "/api/auth/signup";
     try {
       const res = await fetch(path, {
@@ -61,9 +66,12 @@ export default function SignInPage() {
             <p className="kicker">Your account</p>
             <h2>One login for optimism activities.</h2>
             <p>
-              Earn project coins for participating in tasks. Coins are never redeemable for cash. Groups are stored on
-              this site and reference verified Slyk members—there is no Slyk &quot;groups&quot; API behind them.
+              Earn project coins for tasks, contributions, referrals, and launching sub-projects. Coins are never
+              redeemable for cash. Upside is recorded participation — not a guaranteed return.
             </p>
+            {referral && mode === "sign-up" && (
+              <p className="fineprint">Signing up with referral code {referral}.</p>
+            )}
             <p>
               <button type="button" className="text-button" onClick={() => setMode(mode === "sign-in" ? "sign-up" : "sign-in")}>
                 {mode === "sign-in" ? "Need an account? Sign up" : "Already have an account? Sign in"}
@@ -101,5 +109,13 @@ export default function SignInPage() {
       </main>
       <Footer />
     </>
+  );
+}
+
+export default function SignInPage() {
+  return (
+    <Suspense fallback={null}>
+      <SignInForm />
+    </Suspense>
   );
 }

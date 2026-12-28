@@ -362,12 +362,13 @@ test('vendored kit pin is fsg-kit 727360f or documented', () => {
   assert.equal(pkg.fsgKit.slykTenant, 'optimism.slyk.io');
 });
 
-test('Optimism defaults to SlykPay marketplace under FSG with unset fee = 0', () => {
+test('Optimism defaults to SlykPay marketplace under FSG with unset fee = 300 bps', () => {
   const c = loadConfig({ FSG_PROJECT: 'optimism-project', FSG_SLYK_DOMAIN_SLUG: 'optimism' });
   assert.equal(c.stripe.platformAccountId, SLYKPAY_PLATFORM_ACCOUNT);
   assert.equal(c.stripe.chargeMode, 'marketplace');
   assert.equal(c.stripe.platformFeeBps, PLATFORM_FEE_BPS_WHEN_UNSET);
-  assert.equal(PLATFORM_FEE_BPS_IN_PROVISION_PACKS, 500);
+  assert.equal(PLATFORM_FEE_BPS_WHEN_UNSET, 300);
+  assert.equal(PLATFORM_FEE_BPS_IN_PROVISION_PACKS, 300);
   assert.equal(c.slyk.ownerEmail, 'tim@slyk.io');
   assert.equal(c.slyk.domainSlug, 'optimism');
   assert.equal(c.aws.region, 'us-west-2');
@@ -935,10 +936,13 @@ test('Slyk provision dry-run plans optimism tenant owned by tim@slyk.io without 
   assert.equal(plan.project, 'optimism-project');
   assert.equal(plan.aws.bucket, 'dfx-543135316866-optimism-project-store');
   assert.equal(plan.aws.table, 'dfx-543135316866-optimism-project-registry');
-  assert.equal(plan.fees.whenUnsetBps, 0);
-  assert.equal(plan.fees.provisionPackBps, 500);
+  assert.equal(plan.fees.whenUnsetBps, 300);
+  assert.equal(plan.fees.provisionPackBps, 300);
+  assert.equal(plan.fees.slykPayPlatformFeeBps, 300);
+  assert.equal(plan.fees.slykRaiseFeeBps, 500);
   assert.equal(plan.features.slykRaise, 'Requires approval');
   assert.equal(plan.features.rewardCoinsRedeemable, false);
+  assert.equal(plan.features.upsideTracking, true);
   assert.equal(plan.features.netlifyDeployPreviews, false);
   assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.slug === 'optimism' && c.dryRun === true));
   assert.equal(plan.slyk.planned?.sendInvite, false);
@@ -1053,6 +1057,7 @@ test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.
   assert.match(yaml, /dfx-543135316866-optimism-project-registry/);
   assert.match(yaml, /dfx-543135316866-optimism-project-site/);
   assert.match(yaml, /FSG_SLYK_DOMAIN_SLUG: optimism/);
+  assert.match(yaml, /FSG_PLATFORM_FEE_BPS: '300'/);
   assert.match(yaml, /NEXT_PUBLIC_FSG_CHECKOUT: '1'/);
   assert.match(yaml, /FSG_AWS_USE_INSTANCE_ROLE/);
   assert.match(yaml, /OPTIMISM_REWARD_ASSET: optimism/);

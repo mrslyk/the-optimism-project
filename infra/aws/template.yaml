@@ -150,6 +150,7 @@ Resources:
           FSG_SECRETS_NAME: fsg/optimism-project/runtime
           FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
           FSG_STRIPE_PROVIDER: slykpay
+          FSG_PLATFORM_FEE_BPS: '300'
           FSG_SLYK_DOMAIN_SLUG: optimism
           FSG_SLYK_OWNER_EMAIL: tim@slyk.io
           FSG_PROVISION_DRY_RUN: '1'
@@ -197,6 +198,7 @@ Resources:
           FSG_SECRETS_NAME: fsg/optimism-project/runtime
           FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
           FSG_STRIPE_PROVIDER: slykpay
+          FSG_PLATFORM_FEE_BPS: '300'
           FSG_SLYK_DOMAIN_SLUG: optimism
           # Needed so deferred Connect webhook creation can build the CloudFront URL.
           FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride

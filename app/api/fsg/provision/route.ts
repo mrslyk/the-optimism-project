@@ -37,6 +37,7 @@ export async function POST(req: Request) {
         existingStripeAccountId:
           typeof body.existingStripeAccountId === 'string' ? body.existingStripeAccountId : undefined,
         personKey: typeof body.personKey === 'string' ? body.personKey : undefined,
+        launcherUserId: typeof body.launcherUserId === 'string' ? body.launcherUserId : undefined,
       });
       return Response.json(
         { ...result, hosting: planOptimismHosting({ dryRun }), feeReport: fsg.provision.feeReport() },

@@ -13,8 +13,8 @@
     "deploy:aws": "node scripts/deploy-aws.mjs",
     "deploy:aws:live": "DEPLOY_AWS=1 node scripts/deploy-aws.mjs",
     "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext start",
-    "test": "node --test tests/fsg-payments.test.mjs tests/slyk-session.test.mjs tests/deploy-aws.test.mjs && npm run build && node --test tests/rendered-html.test.mjs",
-    "test:fsg": "node --test tests/fsg-payments.test.mjs tests/slyk-session.test.mjs tests/deploy-aws.test.mjs",
+    "test": "node --test tests/fsg-payments.test.mjs tests/incentives.test.mjs tests/slyk-session.test.mjs tests/deploy-aws.test.mjs && npm run build && node --test tests/rendered-html.test.mjs",
+    "test:fsg": "node --test tests/fsg-payments.test.mjs tests/incentives.test.mjs tests/slyk-session.test.mjs tests/deploy-aws.test.mjs",
     "test:slyk": "node --test tests/slyk-session.test.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern .aws-next",
     "db:generate": "drizzle-kit generate"

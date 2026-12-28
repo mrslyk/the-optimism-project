@@ -201,7 +201,7 @@ async function ensureSecret(sm) {
       FSG_SAAS_MANAGER_URL: '',
       FSG_SETTING_MANAGER_URL: '',
       FSG_SLYK_OWNER_PASSWORD: '',
-      FSG_PLATFORM_FEE_BPS: '',
+      FSG_PLATFORM_FEE_BPS: '300',
       FSG_STRIPE_PROJECT_ACCOUNT: '',
       ...incoming,
     };

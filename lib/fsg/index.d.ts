@@ -8,6 +8,7 @@ export const MAIN_TENANT: string;
 export const SLYKPAY_PLATFORM_ACCOUNT: string;
 export const PLATFORM_FEE_BPS_WHEN_UNSET: number;
 export const PLATFORM_FEE_BPS_IN_PROVISION_PACKS: number;
+export const SLYK_RAISE_FEE_BPS: number;
 export const FEATURES: Record<string, { enabled: boolean; status: string; summary?: string }>;
 export class FeatureDisabledError extends Error {
   status: number;
