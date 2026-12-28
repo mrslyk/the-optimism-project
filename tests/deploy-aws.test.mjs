@@ -20,7 +20,11 @@ test('deploy script exists and aborts on secret read failures other than not-fou
   assert.match(src, /PutRolePolicyCommand/);
   assert.match(src, /CreateInvalidationCommand|invalidate/);
   assert.match(src, /webhookEndpoints\.create/);
-  assert.match(src, /created\.secret/);
+  assert.match(src, /connect:\s*true/);
+  assert.match(src, /STRIPE_CONNECT_WEBHOOK_SECRET/);
+  assert.match(src, /connect_not_approved|Connect not approved/);
+  assert.match(src, /stripe-connect-webhook/);
+  assert.match(src, /settle-handler/);
   assert.match(src, /STRIPE_WEBHOOK_SECRET/);
   assert.match(src, /slyk\/provisioner\/optimism/);
   assert.match(src, /ExistingSecretsArn/);
@@ -29,6 +33,9 @@ test('deploy script exists and aborts on secret read failures other than not-fou
   assert.match(src, /optimism-project/);
   assert.match(src, /build:aws|FSG_AWS_BUILD|standalone/);
   assert.doesNotMatch(src, /console\.log\([^)]*SecretString/);
+  const groups = readFileSync(join(ROOT, 'lib/groups-app.ts'), 'utf8');
+  assert.doesNotMatch(groups, /import\(['\"]\.\/fsg-runtime\.ts['\"]\)/);
+  assert.match(groups, /get-optimism-fsg\.mjs/);
 });
 
 test('runtime secrets loader and instrumentation exist for Next Lambda', () => {

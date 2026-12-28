@@ -169,6 +169,44 @@ Resources:
             Path: /
             Method: ANY
 
+  # Periodic settlement — does not rely solely on Connect account.updated.
+  # Skips refunded/disputed payments inside settlePendingTransfers.
+  OptimismSettle:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: optimism-project-settle
+      Role: !Ref ExistingRuntimeRoleArn
+      CodeUri: ../../.aws-next/
+      Handler: settle-handler.handler
+      Runtime: nodejs22.x
+      Timeout: 60
+      MemorySize: 512
+      Architectures: [arm64]
+      Environment:
+        Variables:
+          NODE_ENV: production
+          FSG_PROJECT: optimism-project
+          FSG_LAUNCHER: optimism-project
+          FSG_HOSTING: aws-production
+          FSG_STORE: aws
+          FSG_AWS_USE_INSTANCE_ROLE: '1'
+          FSG_AWS_REGION: us-west-2
+          FSG_S3_BUCKET: !Ref ExistingDataBucket
+          FSG_DDB_TABLE: !Ref ExistingRegistryTable
+          FSG_SECRETS_ARN: !Ref ExistingSecretsArn
+          FSG_SECRETS_NAME: fsg/optimism-project/runtime
+          FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
+          FSG_STRIPE_PROVIDER: slykpay
+          FSG_SLYK_DOMAIN_SLUG: optimism
+      Events:
+        SettleTick:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Settle pending marketplace transfers when Express is payouts-ready
+            Enabled: true
+            Input: '{"source":"fsg.settle","action":"settle_pending_transfers"}'
+
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
@@ -231,6 +269,8 @@ Outputs:
     Value: !Ref ExistingRegistryTable
   SecretsArn:
     Value: !Ref ExistingSecretsArn
+  SettleFunction:
+    Value: !Ref OptimismSettle
   SlykTenant:
     Value: optimism.slyk.io
   PlatformAccount:

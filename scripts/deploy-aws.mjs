@@ -59,6 +59,7 @@ function suppliedSecrets() {
   const keys = [
     'STRIPE_SECRET_KEY',
     'STRIPE_WEBHOOK_SECRET',
+    'STRIPE_CONNECT_WEBHOOK_SECRET',
     'FSG_ADMIN_TOKEN',
     'FSG_MAILER_URL',
     'FSG_MAILER_TOKEN',
@@ -186,6 +187,7 @@ async function ensureSecret(sm) {
     const body = {
       STRIPE_SECRET_KEY: '',
       STRIPE_WEBHOOK_SECRET: '',
+      STRIPE_CONNECT_WEBHOOK_SECRET: '',
       FSG_ADMIN_TOKEN: '',
       FSG_MAILER_URL: '',
       FSG_MAILER_TOKEN: '',
@@ -316,6 +318,8 @@ async function ensureRuntimePermissions(iam, secretArn) {
         Resource: [
           `arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/optimism-project-app`,
           `arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/optimism-project-app:*`,
+          `arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/optimism-project-settle`,
+          `arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/optimism-project-settle:*`,
         ],
       },
       {
@@ -407,15 +411,37 @@ function buildPackage() {
     cpSync(publicSrc, join(PACKAGE_DIR, 'public'), { recursive: true });
   }
 
-  // Secrets bootstrap must be present beside server.js (not only under .next).
+  // Secrets bootstrap + settle handler must be present beside server.js (not only under .next).
   mkdirSync(join(PACKAGE_DIR, 'lib'), { recursive: true });
   cpSync(
     join(ROOT, 'lib', 'load-runtime-secrets.js'),
     join(PACKAGE_DIR, 'lib', 'load-runtime-secrets.js'),
   );
+  cpSync(join(ROOT, 'lib', 'fsg'), join(PACKAGE_DIR, 'lib', 'fsg'), { recursive: true });
   writeFileSync(
     join(PACKAGE_DIR, 'secrets-bootstrap.mjs'),
     `import { loadRuntimeSecrets } from './lib/load-runtime-secrets.js';\nawait loadRuntimeSecrets();\n`,
+  );
+  writeFileSync(
+    join(PACKAGE_DIR, 'settle-handler.mjs'),
+    `import { loadRuntimeSecrets } from './lib/load-runtime-secrets.js';
+import { createFsg } from './lib/fsg/index.js';
+
+export async function handler(event = {}) {
+  await loadRuntimeSecrets({ force: true });
+  const fsg = await createFsg();
+  const result = await fsg.payments.settlePendingTransfers();
+  return {
+    statusCode: 200,
+    body: JSON.stringify({
+      ok: true,
+      source: event?.source || 'fsg.settle',
+      ...result,
+      settledCount: Array.isArray(result?.settled) ? result.settled.length : 0,
+    }),
+  };
+}
+`,
   );
 
   const runSh = `#!/bin/bash
@@ -575,26 +601,74 @@ async function invalidate(distributionId) {
   return { ok: true };
 }
 
+function isConnectNotApprovedError(err) {
+  const msg = String(err?.message || err || '');
+  const code = String(err?.code || err?.raw?.code || '');
+  return (
+    /connect/i.test(msg)
+    && (/not (yet )?approved|not enabled|must be enabled|application.*not|signed up for connect|does not have access to connect/i.test(msg)
+      || code === 'connect_not_enabled'
+      || code === 'account_invalid')
+  ) || /You can only create connect webhook/i.test(msg);
+}
+
+async function ensureOneWebhook(stripe, {
+  url,
+  enabledEvents,
+  description,
+  connect = false,
+}) {
+  // Platform and Connect use distinct paths, so URL match is enough.
+  const listed = await stripe.webhookEndpoints.list({ limit: 100 });
+  const existing = (listed.data || []).find((w) => w.url === url);
+  if (existing) {
+    return { existed: true, id: existing.id, url, connect };
+  }
+
+  const params = {
+    url,
+    enabled_events: enabledEvents,
+    description,
+  };
+  if (connect) params.connect = true;
+
+  const created = await stripe.webhookEndpoints.create(params);
+  return {
+    existed: false,
+    id: created.id,
+    url,
+    connect,
+    secret: created.secret || null,
+  };
+}
+
+/**
+ * Platform webhook (checkout/refunds/disputes) + separate Connect webhook (account.updated).
+ * Connect creation is deferred safely when Connect is not yet approved on the platform.
+ */
 async function ensureStripeWebhook(sm, cloudFrontDomain) {
-  const url = cloudFrontDomain
-    ? `https://${cloudFrontDomain.replace(/^https?:\/\//, '')}/api/stripe-webhook`
+  const host = cloudFrontDomain
+    ? cloudFrontDomain.replace(/^https?:\/\//, '').replace(/\/$/, '')
     : null;
-  if (!url) {
+  if (!host) {
     log('Skipping Stripe webhook registration (no CloudFront domain yet)');
     return { skipped: true };
   }
+  const platformUrl = `https://${host}/api/stripe-webhook`;
+  const connectUrl = `https://${host}/api/stripe-connect-webhook`;
   if (!process.env.STRIPE_SECRET_KEY) {
     log('Skipping Stripe webhook (STRIPE_SECRET_KEY not supplied)');
     return { skipped: true };
   }
   if (!LIVE) {
-    log(`[dry-run] would ensure additive Stripe webhook ${url} and save signing secret`);
-    return { dryRun: true, url };
+    log(`[dry-run] would ensure platform webhook ${platformUrl} and Connect webhook ${connectUrl}`);
+    return { dryRun: true, platformUrl, connectUrl };
   }
+
   const { default: Stripe } = await import('stripe');
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-  const listed = await stripe.webhookEndpoints.list({ limit: 100 });
-  const enabledEvents = [
+
+  const platformEvents = [
     'checkout.session.completed',
     'checkout.session.async_payment_succeeded',
     'checkout.session.async_payment_failed',
@@ -602,30 +676,59 @@ async function ensureStripeWebhook(sm, cloudFrontDomain) {
     'payment_intent.succeeded',
     'payment_intent.payment_failed',
     'charge.refunded',
+    'charge.dispute.created',
     'transfer.created',
     'transfer.reversed',
-    'account.updated',
   ];
-  const hit = (listed.data || []).find((w) => w.url === url);
-  if (hit) {
-    log(`Stripe webhook already present for ${url}`);
-    // Signing secret is only returned on create — leave existing STRIPE_WEBHOOK_SECRET alone.
-    return { existed: true, id: hit.id, url };
-  }
-  const created = await stripe.webhookEndpoints.create({
-    url,
-    enabled_events: enabledEvents,
-    description: 'optimism-project app webhook (additive)',
+  const connectEvents = ['account.updated'];
+
+  const platform = await ensureOneWebhook(stripe, {
+    url: platformUrl,
+    enabledEvents: platformEvents,
+    description: 'optimism-project platform webhook (additive)',
+    connect: false,
   });
-  log(`Created additive Stripe webhook ${created.id}`);
-  // created.secret is the whsec_… signing secret — persist into runtime secret (never log it).
-  if (created.secret) {
-    await mergeRuntimeSecret(sm, { STRIPE_WEBHOOK_SECRET: created.secret });
-    log('Saved Stripe webhook signing secret into runtime secret');
+  if (platform.existed) {
+    log(`Stripe platform webhook already present for ${platformUrl}`);
   } else {
-    log('Stripe webhook create returned no signing secret — runtime STRIPE_WEBHOOK_SECRET unchanged');
+    log(`Created additive Stripe platform webhook ${platform.id}`);
+    if (platform.secret) {
+      await mergeRuntimeSecret(sm, { STRIPE_WEBHOOK_SECRET: platform.secret });
+      log('Saved Stripe platform webhook signing secret into runtime secret');
+    } else {
+      log('Platform webhook create returned no signing secret — STRIPE_WEBHOOK_SECRET unchanged');
+    }
   }
-  return { existed: false, id: created.id, url, secretSaved: Boolean(created.secret) };
+
+  let connect = { deferred: false };
+  try {
+    connect = await ensureOneWebhook(stripe, {
+      url: connectUrl,
+      enabledEvents: connectEvents,
+      description: 'optimism-project connect webhook (additive)',
+      connect: true,
+    });
+    if (connect.existed) {
+      log(`Stripe Connect webhook already present for ${connectUrl}`);
+    } else {
+      log(`Created additive Stripe Connect webhook ${connect.id}`);
+      if (connect.secret) {
+        await mergeRuntimeSecret(sm, { STRIPE_CONNECT_WEBHOOK_SECRET: connect.secret });
+        log('Saved Stripe Connect webhook signing secret into runtime secret');
+      } else {
+        log('Connect webhook create returned no signing secret — STRIPE_CONNECT_WEBHOOK_SECRET unchanged');
+      }
+    }
+  } catch (err) {
+    if (isConnectNotApprovedError(err)) {
+      log('Stripe Connect not approved yet — deferring Connect webhook until Connect is enabled');
+      connect = { deferred: true, reason: 'connect_not_approved', url: connectUrl };
+    } else {
+      throw err;
+    }
+  }
+
+  return { platform, connect };
 }
 
 async function migrateCloudflareAppData() {

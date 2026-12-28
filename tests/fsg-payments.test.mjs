@@ -489,6 +489,83 @@ test('account.updated settles transferPending payments once Express is payouts-r
   assert.ok(payment.transferId);
 });
 
+test('periodic settlePendingTransfers skips refunded and disputed payments', async () => {
+  const { fsg, stripe } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' } });
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_ready',
+    payoutsEnabled: true,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_ok', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferPending: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_ok',
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_refunded', {
+    status: 'refunded',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferPending: false,
+    settlementBlocked: true,
+    refundedCents: 2000,
+    paymentIntent: 'pi_refunded',
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_disputed', {
+    status: 'disputed',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferPending: false,
+    settlementBlocked: true,
+    disputeId: 'dp_1',
+    paymentIntent: 'pi_disputed',
+  });
+
+  const result = await fsg.payments.settlePendingTransfers();
+  assert.equal(result.settled.length, 1);
+  assert.equal(result.settled[0].sessionId, 'cs_ok');
+  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_ready');
+});
+
+test('charge.dispute.created blocks pending settlement', async () => {
+  const { fsg } = await kit();
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_disp', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 5000,
+    currency: 'usd',
+    transferPending: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_disp',
+  });
+  const result = await fsg.payments.handleEvent({
+    id: 'evt_dispute',
+    type: 'charge.dispute.created',
+    created: 1_790_000_300,
+    data: {
+      object: {
+        id: 'dp_test',
+        amount: 5000,
+        payment_intent: 'pi_disp',
+        metadata: { fsg_project: 'optimism-project', fsg_tenant: MAIN_TENANT },
+      },
+    },
+  });
+  assert.equal(result.action, 'charge_disputed');
+  const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_disp');
+  assert.equal(pay.status, 'disputed');
+  assert.equal(pay.transferPending, false);
+  assert.equal(pay.settlementBlocked, true);
+});
+
 test('person Express account can be reused across tenants', async () => {
   const { fsg } = await kit();
   await fsg.payments.ensureAccount({
@@ -626,6 +703,9 @@ test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.
   assert.match(yaml, /b689b0a8-53d0-40ab-baf2-68738e2966ac/); // AllViewerExceptHostHeader
   assert.doesNotMatch(yaml, /b689b0a8-53d0-40ab-baf2-68738f896c7f/);
   assert.match(yaml, /AWS::Serverless::Function/);
+  assert.match(yaml, /optimism-project-settle/);
+  assert.match(yaml, /settle-handler\.handler/);
+  assert.match(yaml, /rate\(15 minutes\)/);
   assert.match(yaml, /nodejs22\.x/);
   assert.match(yaml, /fsg-optimism-project-runtime/);
   assert.match(yaml, /dfx-543135316866-optimism-project-store/);

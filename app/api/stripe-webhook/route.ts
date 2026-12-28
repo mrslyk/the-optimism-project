@@ -10,7 +10,8 @@ export async function POST(req: Request) {
 
     let event;
     try {
-      event = fsg.payments.verifyWebhook(rawBody, signature);
+      // Platform endpoint — checkout/refunds/disputes (not Connect account.updated).
+      event = fsg.payments.verifyWebhook(rawBody, signature, { connect: false });
     } catch (err) {
       if (err instanceof FsgConfigError) throw err;
       return Response.json({ error: 'Invalid signature' }, { status: 400 });

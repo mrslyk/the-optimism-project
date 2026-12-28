@@ -3,8 +3,8 @@ import { MAIN_TENANT } from './fsg/tenant.js';
 import { slykGet } from './slyk-client.js';
 
 async function getFsg() {
-  const { optimismFsg } = await import('./fsg-runtime.ts');
-  return optimismFsg();
+  const { getOptimismFsg } = await import('./get-optimism-fsg.mjs');
+  return getOptimismFsg();
 }
 
 export type AppGroup = {
