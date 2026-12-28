@@ -1,0 +1,286 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  The Optimism Project — AWS HTTPS hosting for the full Next.js SSR app (Lambda nodejs22.x +
+  CloudFront + public-asset S3). Reuses existing FSG data plane:
+  dfx-543135316866-optimism-project-store, dfx-543135316866-optimism-project-registry,
+  role fsg-optimism-project-runtime. Runtime secret fsg/optimism-project/runtime is owned by
+  scripts/deploy-aws.mjs (not created here). Slyk tenant remains optimism.slyk.io.
+  Do not apply from agents without Tim’s go-ahead.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: production
+    AllowedValues: [staging, production]
+  ExistingRuntimeRoleArn:
+    Type: String
+    Default: 'arn:aws:iam::543135316866:role/fsg-optimism-project-runtime'
+    Description: Existing FSG runtime role — reuse; do not invent a second role.
+  ExistingDataBucket:
+    Type: String
+    Default: dfx-543135316866-optimism-project-store
+    Description: Existing FSG store bucket — reference only; do not create.
+  ExistingRegistryTable:
+    Type: String
+    Default: dfx-543135316866-optimism-project-registry
+    Description: Existing FSG DynamoDB table (pk/sk) — reference only; gsi1 added by deploy script.
+  ExistingSecretsArn:
+    Type: String
+    Default: ''
+    Description: >
+      ARN of fsg/optimism-project/runtime created/updated by scripts/deploy-aws.mjs.
+      Required for Lambda secret loading. Do not declare a second Secrets Manager resource here.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain (DNS cutover is operator-owned; leave empty here).
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: Required only when DomainName is set.
+  CloudFrontDomainOverride:
+    Type: String
+    Default: ''
+    Description: Set after first deploy so Lambda checkout returns use the CloudFront domain.
+
+Conditions:
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref AcmCertificateArn, '']]
+  HasSecretsArn: !Not [!Equals [!Ref ExistingSecretsArn, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 60
+    MemorySize: 1024
+    Architectures: [arm64]
+
+Resources:
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: dfx-543135316866-optimism-project-site
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - { Key: fsg:project, Value: optimism-project }
+        - { Key: Stage, Value: !Ref Stage }
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'optimism-project-site-oac-${Stage}'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt SiteBucket.Arn, !Sub '${SiteBucket.Arn}/*']
+            Condition:
+              Bool: { aws:SecureTransport: 'false' }
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/optimism-project-app
+      RetentionInDays: 30
+
+  OptimismApp:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: optimism-project-app
+      Role: !Ref ExistingRuntimeRoleArn
+      CodeUri: ../../.aws-next/
+      Handler: run.sh
+      Runtime: nodejs22.x
+      Timeout: 60
+      MemorySize: 1024
+      Architectures: [arm64]
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:25
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_PORT: '3000'
+          PORT: '3000'
+          NODE_ENV: production
+          FSG_PROJECT: optimism-project
+          FSG_LAUNCHER: optimism-project
+          FSG_HOSTING: aws-production
+          FSG_STORE: aws
+          FSG_AWS_USE_INSTANCE_ROLE: '1'
+          FSG_AWS_REGION: us-west-2
+          FSG_S3_BUCKET: !Ref ExistingDataBucket
+          FSG_DDB_TABLE: !Ref ExistingRegistryTable
+          FSG_SITE_BUCKET: !Ref SiteBucket
+          FSG_SECRETS_ARN: !Ref ExistingSecretsArn
+          FSG_SECRETS_NAME: fsg/optimism-project/runtime
+          FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
+          FSG_STRIPE_PROVIDER: slykpay
+          FSG_PLATFORM_FEE_BPS: '300'
+          FSG_SLYK_DOMAIN_SLUG: optimism
+          FSG_SLYK_OWNER_EMAIL: tim@slyk.io
+          # Live deployment provisions child projects for real (launch-child ignores client dryRun).
+          FSG_PROVISION_DRY_RUN: '0'
+          FSG_PROVISION_QUEUE_URL: !Sub 'https://sqs.us-west-2.amazonaws.com/${AWS::AccountId}/fsg-slyk-provision'
+          FSG_SLYK_REWARD_ASSET_CODE: optimism
+          NEXT_PUBLIC_FSG_CHECKOUT: '1'
+          FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride
+          OPTIMISM_REWARD_ASSET: optimism
+          OPTIMISM_REWARD_SYMBOL: OPTIMISM
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+        Root:
+          Type: HttpApi
+          Properties:
+            Path: /
+            Method: ANY
+
+  # Periodic settlement — does not rely solely on Connect account.updated.
+  # Skips refunded/disputed payments inside settlePendingTransfers.
+  OptimismSettle:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: optimism-project-settle
+      Role: !Ref ExistingRuntimeRoleArn
+      CodeUri: ../../.aws-next/
+      Handler: settle-handler.handler
+      Runtime: nodejs22.x
+      Timeout: 60
+      MemorySize: 512
+      Architectures: [arm64]
+      Environment:
+        Variables:
+          NODE_ENV: production
+          FSG_PROJECT: optimism-project
+          FSG_LAUNCHER: optimism-project
+          FSG_HOSTING: aws-production
+          FSG_STORE: aws
+          FSG_AWS_USE_INSTANCE_ROLE: '1'
+          FSG_AWS_REGION: us-west-2
+          FSG_S3_BUCKET: !Ref ExistingDataBucket
+          FSG_DDB_TABLE: !Ref ExistingRegistryTable
+          FSG_SECRETS_ARN: !Ref ExistingSecretsArn
+          FSG_SECRETS_NAME: fsg/optimism-project/runtime
+          FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
+          FSG_STRIPE_PROVIDER: slykpay
+          FSG_PLATFORM_FEE_BPS: '300'
+          FSG_SLYK_DOMAIN_SLUG: optimism
+          # Needed so deferred Connect webhook creation can build the CloudFront URL.
+          FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride
+      Events:
+        SettleTick:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Settle pending marketplace transfers when Express is payouts-ready
+            Enabled: true
+            Input: '{"source":"fsg.settle","action":"settle_pending_transfers"}'
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: The Optimism Project HTTPS (SSR Lambda + public assets)
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: app-lambda
+            DomainName: !Sub '${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+          - Id: site-s3
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: app-lambda
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled (SSR)
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # AllViewerExceptHostHeader
+        CacheBehaviors:
+          - PathPattern: /_next/static/*
+            TargetOriginId: site-s3
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+        # Intentionally no CustomErrorResponses — do not turn API 4xx/5xx into 200 HTML.
+
+Outputs:
+  ApiEndpoint:
+    Description: Optimism Project HTTP API (SSR)
+    Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  CloudFrontDomain:
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Value: !Ref Distribution
+  RuntimeRole:
+    Value: fsg-optimism-project-runtime
+  DataBucket:
+    Value: !Ref ExistingDataBucket
+  SiteBucket:
+    Value: !Ref SiteBucket
+  DynamoTable:
+    Value: !Ref ExistingRegistryTable
+  SecretsArn:
+    Value: !Ref ExistingSecretsArn
+  SettleFunction:
+    Value: !Ref OptimismSettle
+  SlykTenant:
+    Value: optimism.slyk.io
+  PlatformAccount:
+    Value: acct_1FUya9IaVtodKh2s
+  Note:
+    Value: 'Runtime secret is owned by scripts/deploy-aws.mjs. DNS cutover and live provision are operator-owned.'

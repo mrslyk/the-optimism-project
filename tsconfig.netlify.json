@@ -6,8 +6,9 @@
     "app/**/*.ts",
     "app/**/*.tsx",
     "lib/**/*.ts",
+    "lib/**/*.js",
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules", ".netlify"]
+  "exclude": ["node_modules", ".netlify", "infra"]
 }

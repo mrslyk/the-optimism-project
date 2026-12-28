@@ -7,3 +7,11 @@
 
 [[plugins]]
   package = "@netlify/plugin-nextjs"
+
+# Prefer AWS (infra/lambda + CloudFront) for kit payment/webhook runtimes.
+# Never use Netlify Deploy Previews for Stripe / Slyk / provision traffic.
+[context.deploy-preview]
+  ignore = "exit 0"
+
+[context.branch-deploy]
+  ignore = "exit 0"
