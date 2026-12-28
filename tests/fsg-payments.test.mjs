@@ -950,25 +950,60 @@ test('Slyk provision dry-run plans optimism tenant owned by tim@slyk.io without 
 
 test('real create-or-reuse provision (fakes) binds Optimism Express and reuses AWS', async () => {
   const { fsg, stripe, mailer, slykClient } = await kit();
-  const result = await fsg.provision.provisionProject({
-    dryRun: false,
-    businessName: 'The Optimism Project',
-    existingBuckets: ['dfx-543135316866-optimism-project-store'],
-    existingTables: ['dfx-543135316866-optimism-project-registry'],
-  });
-  assert.equal(result.ok, true);
-  assert.equal(result.dryRun, false);
-  assert.equal(result.aws.bucket, 'dfx-543135316866-optimism-project-store');
-  assert.equal(result.aws.table, 'dfx-543135316866-optimism-project-registry');
-  assert.equal(result.aws.roleName, 'fsg-optimism-project-runtime');
-  assert.equal(result.aws.steps.s3.reused, true);
-  assert.equal(result.aws.steps.dynamodb.reused, true);
-  assert.equal(result.stripe.stripeAccountId, 'acct_1');
-  assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.dryRun === false));
-  assert.ok(slykClient.calls.some((c) => c.op === 'ensureSharedWebhooks'));
-  assert.equal(stripe.calls.webhooks.some((w) => w.action === 'create'), false);
-  assert.equal(result.mailer.endpoints.notify, '/api/notify');
-  assert.equal(mailer.sent.length, 0, 'provision itself must not send emails');
+  // Live incentives create tasks via createSlykApiClient → global fetch (apikey header).
+  const prevFetch = globalThis.fetch;
+  let taskPosts = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('api.slyk.io')) {
+      const headers = init.headers || {};
+      assert.equal(headers.apikey, 'slyk_test_key');
+      assert.equal(headers.Authorization, undefined);
+      if (u.includes('/tasks') && (!init.method || init.method === 'GET')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
+      }
+      if (u.includes('/tasks') && init.method === 'POST') {
+        taskPosts += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ data: { id: `task_${taskPosts}` } }),
+        };
+      }
+      if (u.includes('/settings')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: { ok: true } }) };
+      }
+      throw new Error(`Unexpected Slyk fetch in provision test: ${u}`);
+    }
+    if (typeof prevFetch === 'function') return prevFetch(url, init);
+    throw new Error(`Unexpected fetch ${u}`);
+  };
+  try {
+    const result = await fsg.provision.provisionProject({
+      dryRun: false,
+      businessName: 'The Optimism Project',
+      existingBuckets: ['dfx-543135316866-optimism-project-store'],
+      existingTables: ['dfx-543135316866-optimism-project-registry'],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.failures || result));
+    assert.equal(result.dryRun, false);
+    assert.equal(result.aws.bucket, 'dfx-543135316866-optimism-project-store');
+    assert.equal(result.aws.table, 'dfx-543135316866-optimism-project-registry');
+    assert.equal(result.aws.roleName, 'fsg-optimism-project-runtime');
+    assert.equal(result.aws.steps.s3.reused, true);
+    assert.equal(result.aws.steps.dynamodb.reused, true);
+    assert.equal(result.stripe.stripeAccountId, 'acct_1');
+    assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.dryRun === false));
+    assert.ok(slykClient.calls.some((c) => c.op === 'ensureSharedWebhooks'));
+    assert.equal(stripe.calls.webhooks.some((w) => w.action === 'create'), false);
+    assert.equal(result.mailer.endpoints.notify, '/api/notify');
+    assert.equal(mailer.sent.length, 0, 'provision itself must not send emails');
+    assert.ok(result.incentives?.ok);
+    assert.equal(result.incentives?.slykTasks?.skipped, false);
+    assert.ok(taskPosts > 0, 'launcher tasks created with domain apikey');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test('contact goes through fsg-mailer /api/contact (Bearer notify path available)', async () => {

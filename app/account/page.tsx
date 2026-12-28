@@ -103,15 +103,16 @@ export default function AccountPage() {
     setBusy(true);
     setFlash(null);
     try {
-      const res = await api<{ reward?: { amount: number; alreadyClaimed?: boolean } }>("/api/slyk/contribute", {
+      const res = await api<{ reward?: { amount: number }; status?: string; note?: string }>("/api/slyk/contribute", {
         method: "POST",
         body: JSON.stringify({ topic: "account-contribution", message: contributeMsg }),
       });
       setContributeMsg("");
       setFlash(
-        res.reward?.alreadyClaimed
-          ? "That contribution was already rewarded."
-          : `Contribution recorded — ${res.reward?.amount ?? ""} reward coins and upside.`,
+        res.note ||
+          (res.status === "pending_approval"
+            ? "Contribution submitted for review. Coins are granted only after approval."
+            : `Contribution recorded — ${res.reward?.amount ?? ""} reward coins and upside.`),
       );
       await load();
     } catch (err) {
@@ -229,8 +230,8 @@ export default function AccountPage() {
               {me?.invite && (
                 <p>
                   Invite link: <a href={me.invite.url}>{me.invite.url}</a>
-                  {me.referral?.earnPercentage != null && (
-                    <> · Referral earn {me.referral.earnPercentage}%</>
+                  {me.referral?.earnEnabled && me.referral?.earnPercentage != null && (
+                    <> · Growth Tools referral {me.referral.earnPercentage}%</>
                   )}
                 </p>
               )}
@@ -242,7 +243,7 @@ export default function AccountPage() {
               <p>{upside?.note || me?.economy?.note}</p>
               <p className="fineprint">
                 {upside?.display?.poolNote ||
-                  `SharePoolPct ${me?.economy?.sharePoolPct ?? 20}% when offerings open. Payouts and conversion: Requires approval. Not a guaranteed return.`}
+                  'Tracked participation only. Payouts and conversion require approval — not a guaranteed return.'}
               </p>
             </section>
             <section id="earn">

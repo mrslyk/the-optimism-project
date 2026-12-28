@@ -7,12 +7,13 @@ import {
 } from '@/lib/fsg-runtime';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
 import { REWARD_AMOUNTS } from '@/lib/incentives/economy.js';
+import { childLaunchDryRun, MAX_LIVE_LAUNCHES_PER_USER } from '@/lib/incentives/launch-policy.js';
 import { optimismIncentives } from '@/lib/incentives/runtime.js';
 import { readSession } from '@/lib/session';
 
 /**
- * Signed-in launcher: provision a child sub-project with incentives auto-wired,
- * then grant the launch_subproject reward + upside (idempotent per project+user).
+ * Signed-in launcher: provision a child sub-project with incentives auto-wired.
+ * Reward only after successful live (non-dry-run) provisioning.
  */
 export async function POST(req: Request) {
   const session = readSession(req);
@@ -27,9 +28,30 @@ export async function POST(req: Request) {
     if (!project) {
       return Response.json({ error: 'project slug required' }, { status: 400 });
     }
-    const dryRun = typeof body.dryRun === 'boolean' ? body.dryRun : fsg.config.dryRun;
+    // Ignore body.dryRun — server env / production hosting decides.
+    const dryRun = childLaunchDryRun(fsg.config);
     const businessName =
       typeof body.businessName === 'string' ? field(body.businessName, 200) : project;
+
+    if (!dryRun) {
+      const launches = await fsg.store.queryItems(MAIN_TENANT, 'child_project');
+      const mine = (launches || []).filter(
+        (c: { launcherUserId?: string }) => c.launcherUserId === session.userId,
+      );
+      if (mine.length >= MAX_LIVE_LAUNCHES_PER_USER) {
+        return Response.json(
+          {
+            error: `Launch limit reached (${MAX_LIVE_LAUNCHES_PER_USER} live sub-projects per account).`,
+            code: 'launch_limit',
+          },
+          { status: 429 },
+        );
+      }
+      const existing = await fsg.store.getItem(MAIN_TENANT, 'child_project', project);
+      if (existing && existing.launcherUserId !== session.userId) {
+        return Response.json({ error: 'Project slug already taken' }, { status: 409 });
+      }
+    }
 
     const result = await fsg.provision.provisionChildProject({
       project,
@@ -45,7 +67,18 @@ export async function POST(req: Request) {
 
     let reward = null;
     let upside = null;
-    if (result.ok) {
+    // Award only after successful live provisioning (not dry-run).
+    if (result.ok && !result.dryRun) {
+      if (!session.primaryWalletId) {
+        return Response.json(
+          {
+            ...result,
+            reward: null,
+            warning: 'Sub-project provisioned but reward deferred — wallet required.',
+          },
+          { status: 200 },
+        );
+      }
       const incentives = await optimismIncentives(fsg, { tenant: MAIN_TENANT, isLauncher: true });
       const grant = await incentives.granter.grant({
         userId: session.userId,
@@ -54,8 +87,8 @@ export async function POST(req: Request) {
         claimId: `launch:${project}:user:${session.userId}`,
         amount: REWARD_AMOUNTS.launch_subproject,
         description: `Launched sub-project ${project}`,
-        meta: { project, dryRun: Boolean(result.dryRun) },
-        skipTransfer: !session.primaryWalletId || Boolean(result.dryRun),
+        meta: { project, dryRun: false },
+        skipTransfer: false,
       });
       reward = {
         amount: grant.claim?.amount ?? REWARD_AMOUNTS.launch_subproject,
@@ -67,10 +100,12 @@ export async function POST(req: Request) {
     return Response.json(
       {
         ...result,
+        dryRun,
         reward,
         upside,
-        incentivesNote:
-          'Child receives its own reward asset, tasks, referral rewards, and upside tracking automatically.',
+        incentivesNote: result.dryRun
+          ? 'Dry-run plan only — no reward until live provision succeeds.'
+          : 'Child receives its own reward asset, tasks, referral rewards, and upside tracking automatically.',
       },
       { status: result.ok ? 200 : 502 },
     );

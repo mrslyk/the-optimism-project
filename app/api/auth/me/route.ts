@@ -9,6 +9,7 @@ import {
 import { optimismFsg, siteOrigin } from '@/lib/fsg-runtime';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
 import { economyMeta } from '@/lib/incentives/economy.js';
+import { settlePendingRewardsForUser } from '@/lib/incentives/pending-rewards.js';
 import { optimismIncentives } from '@/lib/incentives/runtime.js';
 import { readSession } from '@/lib/session';
 
@@ -34,6 +35,7 @@ export async function GET(req: Request) {
       name: session.name,
       referralCode: session.referralCode,
       primaryWalletId: session.primaryWalletId,
+      verified: false,
     };
 
     const walletId = (user.primaryWalletId as string | undefined) || session.primaryWalletId;
@@ -41,23 +43,27 @@ export async function GET(req: Request) {
     const reward = rewardAssetCode();
     const symbol = rewardAssetSymbol();
     const economy = economyMeta({ projectSlug: 'optimism', isLauncher: true });
+    const verified = user.verified === true || user.verified === 'true';
 
     let referral = {
       earnEnabled: false,
-      earnPercentage: economy.referralEarnPctDefault,
+      earnPercentage: null as number | null,
       purchaseEnabled: false,
       purchasePercentage: null as number | null,
     };
     try {
-      const settings = await slykList('/settings', { page: 1, size: 100 });
+      const settings = await slykList('/settings', { page: 1, size: 100, authMode: 'apikey' });
       const earnEnabled =
         setting(settings, 'referralEarnBonusEnabled') === true ||
         setting(settings, 'referralEarnBonusEnabled') === 'True';
       const earnPct = setting(settings, 'referralEarnBonusPercentage');
       referral = {
-        earnEnabled: Boolean(earnEnabled) || true,
+        earnEnabled: Boolean(earnEnabled),
+        // Only surface a percentage that exists on the live Slyk tenant — never invent 10%.
         earnPercentage:
-          earnPct != null && earnPct !== '' ? Number(earnPct) : economy.referralEarnPctDefault,
+          earnPct != null && earnPct !== '' && Number.isFinite(Number(earnPct))
+            ? Number(earnPct)
+            : null,
         purchaseEnabled:
           setting(settings, 'referralPurchaseBonusEnabled') === true ||
           setting(settings, 'referralPurchaseBonusEnabled') === 'True',
@@ -71,6 +77,16 @@ export async function GET(req: Request) {
     }
 
     const fsg = await optimismFsg();
+    let pendingSettled = null;
+    try {
+      pendingSettled = await settlePendingRewardsForUser(fsg, {
+        referredUserId: String(user.id ?? session.userId),
+        referredVerified: Boolean(verified),
+      });
+    } catch {
+      pendingSettled = null;
+    }
+
     const incentives = await optimismIncentives(fsg, { tenant: MAIN_TENANT, isLauncher: true });
     const upside = await incentives.upside.summary(session.userId);
 
@@ -90,6 +106,7 @@ export async function GET(req: Request) {
         name: user.name ?? session.name,
         referralCode: code,
         primaryWalletId: walletId,
+        verified: Boolean(verified),
       },
       balances: balances.map((b) => ({
         assetCode: b.assetCode,
@@ -110,7 +127,6 @@ export async function GET(req: Request) {
       upside,
       economy: {
         hardCap: economy.hardCap,
-        sharePoolPct: economy.sharePoolPct,
         topN: economy.topN,
         revenueShare: economy.revenueShare,
         slykRaise: economy.slykRaise,
@@ -118,6 +134,7 @@ export async function GET(req: Request) {
       },
       referral,
       invite,
+      pendingRewardsSettled: pendingSettled?.settled || [],
     });
   } catch (err) {
     const e = err as { status?: number; message?: string };

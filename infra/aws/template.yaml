@@ -153,7 +153,8 @@ Resources:
           FSG_PLATFORM_FEE_BPS: '300'
           FSG_SLYK_DOMAIN_SLUG: optimism
           FSG_SLYK_OWNER_EMAIL: tim@slyk.io
-          FSG_PROVISION_DRY_RUN: '1'
+          # Live deployment provisions child projects for real (launch-child ignores client dryRun).
+          FSG_PROVISION_DRY_RUN: '0'
           NEXT_PUBLIC_FSG_CHECKOUT: '1'
           FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride
           OPTIMISM_REWARD_ASSET: optimism

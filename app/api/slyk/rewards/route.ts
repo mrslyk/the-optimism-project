@@ -42,7 +42,6 @@ export async function GET(req: Request) {
       upside,
       economy: {
         hardCap: economy.hardCap,
-        sharePoolPct: economy.sharePoolPct,
         topN: economy.topN,
         revenueShare: economy.revenueShare,
         slykRaise: economy.slykRaise,
