@@ -425,6 +425,70 @@ test('paid marketplace purchase transfers remainder when Express is ready', asyn
   assert.equal(stripe.calls.transfers[0].p.amount, 9500);
 });
 
+test('account.updated settles transferPending payments once Express is payouts-ready', async () => {
+  const { fsg, stripe } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' } });
+
+  // Payment taken before any Express account existed.
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_pending_1', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 2000,
+    currency: 'usd',
+    platformFeeCents: 100,
+    transferCents: 1900,
+    routedTo: 'platform',
+    transferPending: true,
+    projectAccountId: null,
+    paymentIntent: 'pi_pending_1',
+    gsi1pk: 'PAY#cs_pending_1',
+    gsi1sk: MAIN_TENANT,
+  });
+
+  const result = await fsg.payments.handleEvent({
+    id: 'evt_acct_ready',
+    type: 'account.updated',
+    created: 1_790_000_100,
+    data: {
+      object: {
+        id: 'acct_new_optimism',
+        payouts_enabled: true,
+        details_submitted: true,
+        metadata: { fsg_project: 'optimism-project', fsg_role: 'project' },
+      },
+    },
+  });
+
+  assert.equal(result.action, 'project_account_updated');
+  assert.equal(result.settled?.length, 1);
+  assert.equal(result.settled[0].sessionId, 'cs_pending_1');
+  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_new_optimism');
+  assert.equal(stripe.calls.transfers[0].p.amount, 1900);
+
+  // Idempotent: second account.updated must not create another transfer.
+  const again = await fsg.payments.handleEvent({
+    id: 'evt_acct_ready_2',
+    type: 'account.updated',
+    created: 1_790_000_200,
+    data: {
+      object: {
+        id: 'acct_new_optimism',
+        payouts_enabled: true,
+        details_submitted: true,
+        metadata: { fsg_project: 'optimism-project', fsg_role: 'project' },
+      },
+    },
+  });
+  assert.equal(again.action, 'project_account_updated');
+  assert.equal(again.settled?.length || 0, 0);
+  assert.equal(stripe.calls.transfers.length, 1);
+
+  const payment = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_pending_1');
+  assert.equal(payment.transferPending, false);
+  assert.equal(payment.routedTo, 'project');
+  assert.ok(payment.transferId);
+});
+
 test('person Express account can be reused across tenants', async () => {
   const { fsg } = await kit();
   await fsg.payments.ensureAccount({
@@ -556,7 +620,11 @@ test('Netlify Deploy Previews are ignored in netlify.toml', () => {
 test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.x', () => {
   const yaml = readFileSync(join(ROOT, 'infra/aws/template.yaml'), 'utf8');
   assert.match(yaml, /AWS::CloudFront::Distribution/);
-  assert.match(yaml, /AWS::SecretsManager::Secret/);
+  // Runtime secret is owned by deploy-aws.mjs — template only references ExistingSecretsArn.
+  assert.match(yaml, /ExistingSecretsArn/);
+  assert.doesNotMatch(yaml, /Type:\s*AWS::SecretsManager::Secret\b/);
+  assert.match(yaml, /b689b0a8-53d0-40ab-baf2-68738e2966ac/); // AllViewerExceptHostHeader
+  assert.doesNotMatch(yaml, /b689b0a8-53d0-40ab-baf2-68738f896c7f/);
   assert.match(yaml, /AWS::Serverless::Function/);
   assert.match(yaml, /nodejs22\.x/);
   assert.match(yaml, /fsg-optimism-project-runtime/);
@@ -566,6 +634,7 @@ test('AWS template reuses optimism-project data plane and hosts SSR on nodejs22.
   assert.match(yaml, /FSG_SLYK_DOMAIN_SLUG: optimism/);
   assert.match(yaml, /NEXT_PUBLIC_FSG_CHECKOUT: '1'/);
   assert.match(yaml, /FSG_AWS_USE_INSTANCE_ROLE/);
+  assert.match(yaml, /OPTIMISM_REWARD_ASSET: optimism/);
   assert.doesNotMatch(yaml, /BucketName: dfx-543135316866-optimism-project-store/);
   assert.doesNotMatch(yaml, /TableName: dfx-543135316866-optimism-project-registry/);
   assert.doesNotMatch(yaml, /ErrorCode:\s*403[\s\S]*ResponseCode:\s*200/);

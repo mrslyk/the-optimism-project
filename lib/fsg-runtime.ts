@@ -58,6 +58,15 @@ export function setFsgForTests(fsg: unknown) {
   cached = fsg ? Promise.resolve(fsg) : null;
 }
 
+async function ensureSecretsLoaded() {
+  if (process.env.FSG_STORE === 'memory' || process.env.NODE_ENV === 'test') return;
+  if (!process.env.FSG_SECRETS_ARN && !process.env.FSG_SECRETS_MANAGER_ARN && !process.env.FSG_SECRETS_NAME) {
+    return;
+  }
+  const { ensureRuntimeSecrets } = await import('./load-runtime-secrets.js');
+  await ensureRuntimeSecrets();
+}
+
 export async function optimismFsg(opts: { memory?: boolean; env?: Record<string, string | undefined> } = {}) {
   if (opts.memory) {
     return createFsg({
@@ -70,11 +79,21 @@ export async function optimismFsg(opts: { memory?: boolean; env?: Record<string,
       store: createMemoryStore(),
     });
   }
+  await ensureSecretsLoaded();
+  // If webhook secret arrived after a prior cold-start without it, rebuild the FSG client.
+  if (cached && process.env.STRIPE_WEBHOOK_SECRET && !process.env.__FSG_WEBHOOK_BOUND) {
+    cached = null;
+  }
   if (!cached) {
-    cached = createFsg({ env: envRecord(opts.env) }).catch((err) => {
-      cached = null;
-      throw err;
-    });
+    cached = createFsg({ env: envRecord(opts.env) })
+      .then((fsg) => {
+        if (process.env.STRIPE_WEBHOOK_SECRET) process.env.__FSG_WEBHOOK_BOUND = '1';
+        return fsg;
+      })
+      .catch((err) => {
+        cached = null;
+        throw err;
+      });
   }
   return cached;
 }
@@ -127,14 +146,19 @@ export async function requireAdmin(req: Request) {
 
 /**
  * Public origin for checkout return URLs.
- * On AWS, prefer the deployed CloudFront domain — never optimism.slyk.io for returns.
+ * On AWS, prefer the deployed CloudFront domain — never optimism.slyk.io, and never the
+ * baked Netlify fallback when FSG_CLOUDFRONT_DOMAIN is set at runtime.
  */
 export function siteOrigin(req?: Request) {
-  if (process.env.NEXT_PUBLIC_SITE_URL) return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, '');
   const cf = process.env.FSG_CLOUDFRONT_DOMAIN || process.env.CLOUDFRONT_DOMAIN;
   if (cf) {
     const host = String(cf).replace(/^https?:\/\//, '').replace(/\/$/, '');
     return `https://${host}`;
+  }
+  const pub = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, '');
+  const awsHosting = String(process.env.FSG_HOSTING || '').startsWith('aws');
+  if (pub && !(awsHosting && /optimism-project\.netlify\.app$/i.test(pub))) {
+    return pub;
   }
   if (process.env.URL) return String(process.env.URL).replace(/\/$/, '');
   if (req) return new URL(req.url).origin;

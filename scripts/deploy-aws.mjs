@@ -37,6 +37,7 @@ const TABLE = process.env.FSG_DDB_TABLE || OPTIMISM_HOSTING.table;
 const SITE_BUCKET = process.env.FSG_SITE_BUCKET || OPTIMISM_HOSTING.siteBucket;
 const ROLE_NAME = process.env.FSG_RUNTIME_ROLE || OPTIMISM_HOSTING.runtimeRole;
 const SECRET_NAME = process.env.FSG_SECRETS_NAME || OPTIMISM_HOSTING.secretsName;
+const SLYK_PROVISIONER_SECRET = process.env.FSG_SLYK_PROVISIONER_SECRET || 'slyk/provisioner/optimism';
 const LIVE = process.env.DEPLOY_AWS === '1';
 
 function log(msg) {
@@ -78,11 +79,90 @@ function suppliedSecrets() {
   return out;
 }
 
+/**
+ * Runtime secret fsg/optimism-project/runtime is owned ONLY by this script.
+ * CloudFormation receives ExistingSecretsArn and must never CreateSecret the same name.
+ */
+async function readSlykProvisionerApiKey(sm) {
+  const { GetSecretValueCommand } = await import('@aws-sdk/client-secrets-manager');
+  try {
+    const got = await sm.send(new GetSecretValueCommand({ SecretId: SLYK_PROVISIONER_SECRET }));
+    const raw = got.SecretString || Buffer.from(got.SecretBinary || '', 'base64').toString('utf8');
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (!trimmed.startsWith('{')) {
+      log(`Loaded Slyk API key from ${SLYK_PROVISIONER_SECRET}`);
+      return trimmed;
+    }
+    const parsed = JSON.parse(trimmed);
+    const key =
+      parsed.apiKey
+      || parsed.API_KEY
+      || parsed.SLYK_API_KEY
+      || parsed.key
+      || '';
+    if (key) {
+      log(`Loaded Slyk API key from ${SLYK_PROVISIONER_SECRET}`);
+      return String(key);
+    }
+    log(`Secret ${SLYK_PROVISIONER_SECRET} has no recognizable API key field`);
+    return '';
+  } catch (err) {
+    const missing =
+      err?.name === 'ResourceNotFoundException'
+      || err?.__type === 'ResourceNotFoundException'
+      || /ResourceNotFoundException|not found|can't find/i.test(String(err?.message || err));
+    if (missing) {
+      log(`Provisioner secret ${SLYK_PROVISIONER_SECRET} not found — leaving SLYK_API_KEY unchanged`);
+      return '';
+    }
+    throw new Error(
+      `Secrets Manager read failed for ${SLYK_PROVISIONER_SECRET}: ${err?.name || err?.message || err}`,
+    );
+  }
+}
+
+async function putRuntimeSecret(sm, body) {
+  const { PutSecretValueCommand } = await import('@aws-sdk/client-secrets-manager');
+  if (!LIVE) {
+    log(`[dry-run] would PutSecretValue ${SECRET_NAME} keys=${Object.keys(body).join(',')}`);
+    return { dryRun: true };
+  }
+  await sm.send(new PutSecretValueCommand({ SecretId: SECRET_NAME, SecretString: JSON.stringify(body) }));
+  return { ok: true };
+}
+
+async function mergeRuntimeSecret(sm, patch) {
+  const { GetSecretValueCommand } = await import('@aws-sdk/client-secrets-manager');
+  let current = {};
+  try {
+    const got = await sm.send(new GetSecretValueCommand({ SecretId: SECRET_NAME }));
+    current = JSON.parse(got.SecretString || '{}');
+  } catch (err) {
+    const missing =
+      err?.name === 'ResourceNotFoundException'
+      || err?.__type === 'ResourceNotFoundException'
+      || /ResourceNotFoundException|not found|can't find/i.test(String(err?.message || err));
+    if (!missing) {
+      throw new Error(`Secrets Manager read failed for ${SECRET_NAME}: ${err?.name || err?.message || err}`);
+    }
+  }
+  const next = { ...current, ...patch };
+  await putRuntimeSecret(sm, next);
+  log(`Updated secret ${SECRET_NAME} (${Object.keys(patch).join(', ')})`);
+  return { ok: true, keys: Object.keys(patch) };
+}
+
 async function ensureSecret(sm) {
-  const { GetSecretValueCommand, CreateSecretCommand, PutSecretValueCommand } = await import(
+  const { GetSecretValueCommand, CreateSecretCommand, DescribeSecretCommand } = await import(
     '@aws-sdk/client-secrets-manager'
   );
   const incoming = suppliedSecrets();
+  const provisionerKey = await readSlykProvisionerApiKey(sm);
+  if (provisionerKey) {
+    incoming.SLYK_API_KEY = provisionerKey;
+  }
+
   let existing = null;
   try {
     const got = await sm.send(new GetSecretValueCommand({ SecretId: SECRET_NAME }));
@@ -112,6 +192,9 @@ async function ensureSecret(sm) {
       FSG_MAILER_FROM_EMAIL: '',
       FSG_MAILER_FROM_NAME: 'The Optimism Project',
       SLYK_API_KEY: '',
+      SLYK_API_BASE: `https://${OPTIMISM_HOSTING.slykDomain}.slyk.io/api/v1`,
+      SLYK_REWARD_ASSET_CODE: 'optimism',
+      SLYK_INVITE_CODE: 'OPTIMISM',
       OPTIMISM_SESSION_SECRET: '',
       FSG_SAAS_MANAGER_URL: '',
       FSG_SETTING_MANAGER_URL: '',
@@ -151,17 +234,27 @@ async function ensureSecret(sm) {
     merged.OPTIMISM_SESSION_SECRET = randomBytes(48).toString('base64url');
     changed = true;
   }
+  if (!merged.SLYK_REWARD_ASSET_CODE) {
+    merged.SLYK_REWARD_ASSET_CODE = 'optimism';
+    changed = true;
+  }
   if (!changed) {
     log(`Secret ${SECRET_NAME} unchanged (merge no-op)`);
-    return { arn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}`, created: false };
-  }
-  if (!LIVE) {
+  } else if (!LIVE) {
     log(`[dry-run] would merge ${Object.keys(incoming).length} supplied key(s) into ${SECRET_NAME}`);
-    return { arn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}`, created: false, dryRun: true };
+  } else {
+    await putRuntimeSecret(sm, merged);
+    log(`Merged supplied secrets into ${SECRET_NAME}`);
   }
-  await sm.send(new PutSecretValueCommand({ SecretId: SECRET_NAME, SecretString: JSON.stringify(merged) }));
-  log(`Merged supplied secrets into ${SECRET_NAME}`);
-  return { arn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}`, created: false };
+
+  let arn = `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}`;
+  try {
+    const desc = await sm.send(new DescribeSecretCommand({ SecretId: SECRET_NAME }));
+    if (desc.ARN) arn = desc.ARN;
+  } catch {
+    // dry-run / missing describe permission — ARN prefix is enough for SAM param
+  }
+  return { arn, created: false, dryRun: !LIVE && changed ? true : undefined };
 }
 
 async function ensureGsi1(ddb) {
@@ -314,10 +407,22 @@ function buildPackage() {
     cpSync(publicSrc, join(PACKAGE_DIR, 'public'), { recursive: true });
   }
 
+  // Secrets bootstrap must be present beside server.js (not only under .next).
+  mkdirSync(join(PACKAGE_DIR, 'lib'), { recursive: true });
+  cpSync(
+    join(ROOT, 'lib', 'load-runtime-secrets.js'),
+    join(PACKAGE_DIR, 'lib', 'load-runtime-secrets.js'),
+  );
+  writeFileSync(
+    join(PACKAGE_DIR, 'secrets-bootstrap.mjs'),
+    `import { loadRuntimeSecrets } from './lib/load-runtime-secrets.js';\nawait loadRuntimeSecrets();\n`,
+  );
+
   const runSh = `#!/bin/bash
 set -euo pipefail
 cd "\${LAMBDA_TASK_ROOT}"
-exec node server.js
+# Load Secrets Manager into process.env before Next.js starts.
+exec node --import ./secrets-bootstrap.mjs server.js
 `;
   const runPath = join(PACKAGE_DIR, 'run.sh');
   writeFileSync(runPath, runSh);
@@ -331,6 +436,7 @@ exec node server.js
         project: OPTIMISM_HOSTING.project,
         slyk: OPTIMISM_HOSTING.slykDomain,
         runtime: 'nodejs22.x',
+        secretsBootstrap: true,
         builtAt: new Date().toISOString(),
       },
       null,
@@ -393,12 +499,13 @@ async function uploadPublicAssets(s3) {
   return { count: uploads.length };
 }
 
-async function deployStack(cloudFrontDomain) {
+async function deployStack(cloudFrontDomain, secretsArn) {
   const params = [
     `Stage=production`,
     `ExistingRuntimeRoleArn=arn:aws:iam::${ACCOUNT}:role/${ROLE_NAME}`,
     `ExistingDataBucket=${DATA_BUCKET}`,
     `ExistingRegistryTable=${TABLE}`,
+    `ExistingSecretsArn=${secretsArn || ''}`,
     `CloudFrontDomainOverride=${cloudFrontDomain || ''}`,
   ];
   if (!LIVE) {
@@ -468,7 +575,7 @@ async function invalidate(distributionId) {
   return { ok: true };
 }
 
-async function ensureStripeWebhook(cloudFrontDomain) {
+async function ensureStripeWebhook(sm, cloudFrontDomain) {
   const url = cloudFrontDomain
     ? `https://${cloudFrontDomain.replace(/^https?:\/\//, '')}/api/stripe-webhook`
     : null;
@@ -481,30 +588,44 @@ async function ensureStripeWebhook(cloudFrontDomain) {
     return { skipped: true };
   }
   if (!LIVE) {
-    log(`[dry-run] would ensure additive Stripe webhook ${url}`);
+    log(`[dry-run] would ensure additive Stripe webhook ${url} and save signing secret`);
     return { dryRun: true, url };
   }
   const { default: Stripe } = await import('stripe');
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
   const listed = await stripe.webhookEndpoints.list({ limit: 100 });
+  const enabledEvents = [
+    'checkout.session.completed',
+    'checkout.session.async_payment_succeeded',
+    'checkout.session.async_payment_failed',
+    'checkout.session.expired',
+    'payment_intent.succeeded',
+    'payment_intent.payment_failed',
+    'charge.refunded',
+    'transfer.created',
+    'transfer.reversed',
+    'account.updated',
+  ];
   const hit = (listed.data || []).find((w) => w.url === url);
   if (hit) {
     log(`Stripe webhook already present for ${url}`);
+    // Signing secret is only returned on create — leave existing STRIPE_WEBHOOK_SECRET alone.
     return { existed: true, id: hit.id, url };
   }
   const created = await stripe.webhookEndpoints.create({
     url,
-    enabled_events: [
-      'checkout.session.completed',
-      'payment_intent.succeeded',
-      'payment_intent.payment_failed',
-      'charge.refunded',
-      'transfer.created',
-    ],
+    enabled_events: enabledEvents,
     description: 'optimism-project app webhook (additive)',
   });
   log(`Created additive Stripe webhook ${created.id}`);
-  return { existed: false, id: created.id, url };
+  // created.secret is the whsec_… signing secret — persist into runtime secret (never log it).
+  if (created.secret) {
+    await mergeRuntimeSecret(sm, { STRIPE_WEBHOOK_SECRET: created.secret });
+    log('Saved Stripe webhook signing secret into runtime secret');
+  } else {
+    log('Stripe webhook create returned no signing secret — runtime STRIPE_WEBHOOK_SECRET unchanged');
+  }
+  return { existed: false, id: created.id, url, secretSaved: Boolean(created.secret) };
 }
 
 async function migrateCloudflareAppData() {
@@ -576,14 +697,14 @@ async function main() {
   await ensureRuntimePermissions(iam, secret.arn);
   await migrateCloudflareAppData();
 
-  let stack = await deployStack(process.env.FSG_CLOUDFRONT_DOMAIN || '');
+  let stack = await deployStack(process.env.FSG_CLOUDFRONT_DOMAIN || '', secret.arn);
   // Second pass so Lambda env gets the real CloudFront domain for checkout returns.
   if (stack.cloudFrontDomain && stack.cloudFrontDomain !== process.env.FSG_CLOUDFRONT_DOMAIN) {
-    stack = await deployStack(stack.cloudFrontDomain);
+    stack = await deployStack(stack.cloudFrontDomain, secret.arn);
   }
   await uploadPublicAssets(s3);
   await invalidate(stack.distributionId);
-  await ensureStripeWebhook(stack.cloudFrontDomain);
+  await ensureStripeWebhook(sm, stack.cloudFrontDomain);
   log(`Done. CloudFront=${stack.cloudFrontDomain || '(pending)'} API=${stack.apiEndpoint || ''}`);
 }
 

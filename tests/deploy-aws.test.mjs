@@ -20,10 +20,37 @@ test('deploy script exists and aborts on secret read failures other than not-fou
   assert.match(src, /PutRolePolicyCommand/);
   assert.match(src, /CreateInvalidationCommand|invalidate/);
   assert.match(src, /webhookEndpoints\.create/);
+  assert.match(src, /created\.secret/);
+  assert.match(src, /STRIPE_WEBHOOK_SECRET/);
+  assert.match(src, /slyk\/provisioner\/optimism/);
+  assert.match(src, /ExistingSecretsArn/);
+  assert.match(src, /secrets-bootstrap/);
   assert.match(src, /NEXT_PUBLIC_FSG_CHECKOUT/);
   assert.match(src, /optimism-project/);
   assert.match(src, /build:aws|FSG_AWS_BUILD|standalone/);
   assert.doesNotMatch(src, /console\.log\([^)]*SecretString/);
+});
+
+test('runtime secrets loader and instrumentation exist for Next Lambda', () => {
+  assert.equal(existsSync(join(ROOT, 'lib/load-runtime-secrets.js')), true);
+  assert.equal(existsSync(join(ROOT, 'instrumentation.ts')), true);
+  const loader = readFileSync(join(ROOT, 'lib/load-runtime-secrets.js'), 'utf8');
+  assert.match(loader, /ensureRuntimeSecrets|loadRuntimeSecrets/);
+  assert.match(loader, /STRIPE_WEBHOOK_SECRET/);
+  const instru = readFileSync(join(ROOT, 'instrumentation.ts'), 'utf8');
+  assert.match(instru, /loadRuntimeSecrets/);
+});
+
+test('slyk reward asset defaults to optimism', async () => {
+  const { rewardAssetCode } = await import('../lib/slyk-client.js');
+  const prev = process.env.OPTIMISM_REWARD_ASSET;
+  try {
+    delete process.env.OPTIMISM_REWARD_ASSET;
+    assert.equal(rewardAssetCode(), 'optimism');
+  } finally {
+    if (prev === undefined) delete process.env.OPTIMISM_REWARD_ASSET;
+    else process.env.OPTIMISM_REWARD_ASSET = prev;
+  }
 });
 
 test('hosting plan prefers CloudFront for SSR and reuses optimism-project data plane', () => {
@@ -75,10 +102,13 @@ test('deploy-aws dry-run with SKIP_BUILD exits 0', () => {
   assert.match(res.stdout, /Dry-run complete/);
 });
 
-test('next config enables standalone + checkout for AWS builds', () => {
+test('next config enables standalone + checkout for AWS builds without baking Netlify', () => {
   const src = readFileSync(join(ROOT, 'next.config.ts'), 'utf8');
   assert.match(src, /FSG_AWS_BUILD/);
   assert.match(src, /standalone/);
   assert.match(src, /NEXT_PUBLIC_FSG_CHECKOUT/);
+  // AWS build branch must not force the Netlify URL into NEXT_PUBLIC_SITE_URL.
+  assert.match(src, /awsBuild[\s\S]*cloudFront[\s\S]*NEXT_PUBLIC_SITE_URL/);
   assert.equal(existsSync(join(ROOT, 'infra/aws/template.yaml')), true);
+  assert.equal(existsSync(join(ROOT, 'instrumentation.ts')), true);
 });
