@@ -51,16 +51,33 @@ after(() => {
   globalThis.fetch = originalFetch;
 });
 
-function fakeSlykTransfer() {
+function fakeSlykTransfer({ failConfirm = false } = {}) {
   const transfers = [];
+  const byId = new Map();
   const fn = async (path, body) => {
     transfers.push({ path, body, headers: { apikey: 'test_key' } });
-    if (String(path).includes('/approve') || String(path).includes('/confirm')) {
-      return { id: 'tx_settle', status: 'completed' };
+    if (String(path).includes('/approve')) {
+      return { status: 'processing' };
     }
-    return { id: `tx_${transfers.length}`, status: 'pending', ...body };
+    if (String(path).includes('/confirm')) {
+      if (failConfirm) {
+        const err = new Error('confirm failed');
+        err.status = 500;
+        throw err;
+      }
+      const id = String(path).split('/').filter(Boolean)[1];
+      const row = { id, status: 'completed' };
+      byId.set(id, row);
+      return row;
+    }
+    const n = transfers.filter((t) => String(t.path).includes('/transfer')).length;
+    const id = `tx_${n}`;
+    const row = { id, status: 'pending', ...body };
+    byId.set(id, row);
+    return row;
   };
   fn.transfers = transfers;
+  fn.byId = byId;
   return fn;
 }
 
@@ -125,6 +142,8 @@ test('idempotent reward grant credits upside once and transfers once', async () 
     slykTransfer,
     getMasterWallet: async () => 'w_master',
     assetCodeFn: () => 'optimism',
+    getTransaction: async (id) => slykTransfer.byId.get(id) || { id, status: 'completed' },
+    findTransferByExternalReference: async () => null,
   });
 
   const first = await granter.grant({
@@ -137,6 +156,8 @@ test('idempotent reward grant credits upside once and transfers once', async () 
   assert.equal(first.alreadyClaimed, false);
   assert.equal(first.upside.units, REWARD_AMOUNTS.complete_task);
   assert.equal(slykTransfer.transfers.filter((t) => String(t.path).includes('/transfer')).length, 1);
+  assert.equal(first.claim.status, 'settled');
+  assert.ok(first.transfer?.id);
 
   const second = await granter.grant({
     userId: 'u1',
@@ -216,6 +237,8 @@ test('grant resolves master wallet before transfer and uses that fromWalletId', 
     },
     assetCodeFn: () => 'optimism',
     apiKey: 'tenant_key',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
   });
   await granter.grant({
     userId: 'u1',
@@ -229,6 +252,7 @@ test('grant resolves master wallet before transfer and uses that fromWalletId', 
   assert.equal(body.originWalletId, 'w_resolved_master');
   assert.equal(body.destinationWalletId, 'w_user');
   assert.equal(String(body.amount), '10');
+  assert.equal(body.externalReference, 'task:master:u1');
 });
 
 test('pending claim with txId does not transfer again on retry', async () => {
@@ -250,6 +274,8 @@ test('pending claim with txId does not transfer again on retry', async () => {
     slykTransfer,
     getMasterWallet: async () => 'w_master',
     assetCodeFn: () => 'optimism',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
   });
   const result = await granter.grant({
     userId: 'u1',
@@ -263,6 +289,229 @@ test('pending claim with txId does not transfer again on retry', async () => {
   const claim = await granter.getClaim('task:crash:user:u1');
   assert.equal(claim.status, 'settled');
   assert.equal(claim.txId, 'tx_already');
+});
+
+test('incomplete transfer is not marked settled and can be reconciled', async () => {
+  const store = createMemoryStore();
+  const slykTransfer = fakeSlykTransfer({ failConfirm: true });
+  const granter = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    getTransaction: async (id) => ({ id, status: 'pending' }),
+    findTransferByExternalReference: async () => null,
+  });
+  await assert.rejects(
+    () =>
+      granter.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:incomplete:u1',
+        amount: 10,
+      }),
+    /not completed|transfer_incomplete/i,
+  );
+  const claim = await granter.getClaim('task:incomplete:u1');
+  assert.equal(claim.status, 'transferring');
+  assert.ok(claim.txId);
+  assert.notEqual(claim.status, 'settled');
+
+  // Later reconcile when Slyk shows completed — no second transfer.
+  const granter2 = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
+  });
+  const settled = await granter2.grant({
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    claimId: 'task:incomplete:u1',
+    amount: 10,
+  });
+  assert.equal(settled.alreadyClaimed, true);
+  assert.equal(settled.claim.status, 'settled');
+  assert.equal(slykTransfer.transfers.filter((t) => String(t.path).includes('/transfer')).length, 1);
+});
+
+test('failed pre-transfer reopens pending; stale transferring reconciles via externalReference', async () => {
+  const store = createMemoryStore();
+  const slykTransfer = fakeSlykTransfer();
+  const granter = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => null,
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: async () => null,
+    getTransaction: async () => null,
+  });
+  await assert.rejects(
+    () =>
+      granter.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:nomaster:u1',
+        amount: 10,
+      }),
+    /Master wallet/,
+  );
+  const claim = await granter.getClaim('task:nomaster:u1');
+  assert.equal(claim.status, 'pending');
+
+  // Simulate crash: transferring, no txId, stale — reopen then succeed.
+  await store.putItem(MAIN_TENANT, 'reward_claim', 'task:stale:u1', {
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    amount: 10,
+    assetCode: 'optimism',
+    status: 'transferring',
+    transferStartedAt: new Date(Date.now() - 120_000).toISOString(),
+    createdAt: new Date(Date.now() - 120_000).toISOString(),
+  });
+  const lookups = [];
+  const granter2 = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: async (ref) => {
+      lookups.push(ref);
+      return null;
+    },
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+  });
+  const ok = await granter2.grant({
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    claimId: 'task:stale:u1',
+    amount: 10,
+  });
+  assert.equal(ok.claim.status, 'settled');
+  assert.deepEqual(lookups, ['task:stale:u1']);
+  assert.equal(slykTransfer.transfers.filter((t) => String(t.path).includes('/transfer')).length, 1);
+});
+
+test('externalReference lookup failure does not resend transfer', async () => {
+  const store = createMemoryStore();
+  const slykTransfer = fakeSlykTransfer();
+  await store.putItem(MAIN_TENANT, 'reward_claim', 'task:lookupfail:u1', {
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    amount: 10,
+    assetCode: 'optimism',
+    status: 'transferring',
+    updatedAt: new Date().toISOString(),
+  });
+  const granter = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: async () => {
+      throw new Error('slyk down');
+    },
+  });
+  await assert.rejects(
+    () =>
+      granter.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:lookupfail:u1',
+        amount: 10,
+      }),
+    /not resending|external_ref_lookup_failed/i,
+  );
+  assert.equal(slykTransfer.transfers.length, 0);
+});
+
+test('publicProvisionResult strips apiKey and ownerPassword', async () => {
+  const { publicProvisionResult } = await import('../lib/fsg/public-provision.js');
+  const safe = publicProvisionResult({
+    ok: true,
+    dryRun: false,
+    project: 'hope-quest',
+    slyk: {
+      ok: true,
+      apiKey: 'secret_child_key',
+      ownerPassword: 'secret_pw',
+      domain: { id: 'dom_1', slug: 'hope-quest', status: 'ready' },
+    },
+    envHints: { FSG_MAILER_TOKEN: 'raw-token', OPTIMISM_REWARD_ASSET: 'hopequest' },
+    incentives: { ok: true, rewardAsset: { code: 'hopequest' } },
+  });
+  assert.equal(safe.slyk.apiKey, undefined);
+  assert.equal(safe.slyk.ownerPassword, undefined);
+  assert.equal(safe.slyk.apiKeyPresent, true);
+  assert.equal(safe.envHints.FSG_MAILER_TOKEN, '(set)');
+  assert.equal(safe.incentives.rewardAsset.code, 'hopequest');
+});
+
+test('child grant pays child asset and rolls upside to launcher', async () => {
+  const store = createMemoryStore();
+  await store.putItem(MAIN_TENANT, 'child_slyk', 'hope-quest', {
+    project: 'hope-quest',
+    apiKey: 'child_key',
+    apiKeyPresent: true,
+    rewardAssetCode: 'hopequest',
+  });
+  const slykTransfer = fakeSlykTransfer();
+  const { createIncentives } = await import('../lib/incentives/index.js');
+  const child = createIncentives({
+    store,
+    tenant: 'hope-quest',
+    launcherTenant: MAIN_TENANT,
+    isLauncher: false,
+    projectSlug: 'hope-quest',
+    slykTransfer,
+    getMasterWallet: async () => 'w_child_master',
+    apiKey: 'child_key',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
+  });
+  // createIncentives doesn't pass getTransaction — use granter directly
+  const granter = createRewardGranter({
+    store,
+    tenant: 'hope-quest',
+    launcherTenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_child_master',
+    assetCodeFn: () => 'hopequest',
+    apiKey: 'child_key',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
+  });
+  const grant = await granter.grant({
+    userId: 'u-child',
+    walletId: 'w-child',
+    kind: 'complete_task',
+    claimId: 'task:hope-quest:t9:user:u-child',
+    amount: 10,
+    childProject: 'hope-quest',
+  });
+  assert.equal(grant.claim.assetCode, 'hopequest');
+  assert.equal(grant.claim.status, 'settled');
+  assert.equal(slykTransfer.transfers[0].body.assetCode, 'hopequest');
+  assert.equal(slykTransfer.transfers[0].body.originWalletId, 'w_child_master');
+  const childBal = await granter.upside.getBalance('u-child');
+  assert.equal(childBal.units, 10);
+  const launcher = createIncentives({ store, tenant: MAIN_TENANT, isLauncher: true });
+  assert.equal((await launcher.upside.getBalance('u-child')).units, 10);
+  void child;
 });
 
 test('child ensure requires child Slyk API and creates tasks with it', async () => {
@@ -297,13 +546,16 @@ test('child ensure requires child Slyk API and creates tasks with it', async () 
 
 test('launcher upside includes dual-written child participation', async () => {
   const store = createMemoryStore();
+  const slykTransfer = fakeSlykTransfer();
   const childGranter = createRewardGranter({
     store,
     tenant: 'hope-quest',
     launcherTenant: MAIN_TENANT,
-    slykTransfer: fakeSlykTransfer(),
+    slykTransfer,
     getMasterWallet: async () => 'w_master',
     assetCodeFn: () => 'hopequest',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
   });
   await childGranter.grant({
     userId: 'u2',
@@ -354,6 +606,8 @@ test('pending referral settles with real transfer only after verification', asyn
     slykTransfer,
     getMasterWallet: async () => 'w_master',
     assetCodeFn: () => 'optimism',
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+    findTransferByExternalReference: async () => null,
   });
   const grant = await granter.grant({
     userId: 'ref',
@@ -537,6 +791,11 @@ test('live child provision passes child apikey into ensure (tasks not skipped)',
   assert.ok(child.incentives?.ok);
   assert.equal(child.incentives.slykTasks.skipped, false);
   assert.ok(createdTasks.length >= 3);
+  assert.equal(child.slyk?.apiKey, undefined, 'provision response must not leak child apiKey');
+  assert.equal(child.slyk?.ownerPassword, undefined);
+  const creds = await store.getItem(MAIN_TENANT, 'child_slyk', 'live-child');
+  assert.equal(creds.apiKey, 'child_slyk_key');
+  assert.ok(creds.rewardAssetCode);
 
   globalThis.fetch = async (url) => {
     throw new Error(`Unexpected network access in incentives tests: ${url}`);

@@ -3,6 +3,7 @@ import {
   getWalletBalances,
   rewardAssetCode,
   rewardAssetSymbol,
+  slykGet,
   slykList,
   slykRequest,
 } from '@/lib/slyk-client.js';
@@ -15,6 +16,40 @@ import { readSession } from '@/lib/session';
 
 function setting(settings: { code?: string; value?: unknown }[], code: string) {
   return settings.find((s) => s.code === code)?.value;
+}
+
+function coerceVerified(value: unknown): boolean {
+  return value === true || value === 'true' || value === 'True' || value === 1 || value === '1';
+}
+
+/**
+ * Prefer token/validate payload; fall back to server-side apikey user lookup.
+ * Slyk email confirmation sets `verified` on the user record.
+ */
+async function resolveVerified(
+  user: Record<string, unknown>,
+  userId: string,
+): Promise<boolean> {
+  if (coerceVerified(user.verified) || coerceVerified(user.emailVerified)) {
+    return true;
+  }
+  if (user.emailConfirmedAt || user.confirmedAt) return true;
+  try {
+    const remote = (await slykGet(`/users/${encodeURIComponent(userId)}`, {}, {
+      authMode: 'apikey',
+    })) as Record<string, unknown>;
+    if (
+      coerceVerified(remote?.verified) ||
+      coerceVerified(remote?.emailVerified) ||
+      remote?.emailConfirmedAt ||
+      remote?.confirmedAt
+    ) {
+      return true;
+    }
+  } catch {
+    /* keep unverified */
+  }
+  return false;
 }
 
 export async function GET(req: Request) {
@@ -38,12 +73,13 @@ export async function GET(req: Request) {
       verified: false,
     };
 
+    const userId = String(user.id ?? session.userId);
     const walletId = (user.primaryWalletId as string | undefined) || session.primaryWalletId;
     const balances = walletId ? await getWalletBalances(walletId, { token: session.token }) : [];
     const reward = rewardAssetCode();
     const symbol = rewardAssetSymbol();
     const economy = economyMeta({ projectSlug: 'optimism', isLauncher: true });
-    const verified = user.verified === true || user.verified === 'true';
+    const verified = await resolveVerified(user, userId);
 
     let referral = {
       earnEnabled: false,
@@ -80,7 +116,7 @@ export async function GET(req: Request) {
     let pendingSettled = null;
     try {
       pendingSettled = await settlePendingRewardsForUser(fsg, {
-        referredUserId: String(user.id ?? session.userId),
+        referredUserId: userId,
         referredVerified: Boolean(verified),
       });
     } catch {
@@ -101,7 +137,7 @@ export async function GET(req: Request) {
 
     return Response.json({
       user: {
-        id: user.id ?? session.userId,
+        id: userId,
         email: user.email ?? session.email,
         name: user.name ?? session.name,
         referralCode: code,

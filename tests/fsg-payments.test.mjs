@@ -1001,6 +1001,9 @@ test('real create-or-reuse provision (fakes) binds Optimism Express and reuses A
     assert.ok(result.incentives?.ok);
     assert.equal(result.incentives?.slykTasks?.skipped, false);
     assert.ok(taskPosts > 0, 'launcher tasks created with domain apikey');
+    assert.equal(result.slyk?.apiKey, undefined, 'provision must not return raw apiKey');
+    assert.equal(result.slyk?.ownerPassword, undefined);
+    assert.equal(result.slyk?.apiKeyPresent, true);
   } finally {
     globalThis.fetch = prevFetch;
   }

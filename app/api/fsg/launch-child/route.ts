@@ -5,6 +5,7 @@ import {
   fsgFailure,
   optimismFsg,
 } from '@/lib/fsg-runtime';
+import { publicProvisionResult } from '@/lib/fsg/public-provision.js';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
 import { REWARD_AMOUNTS } from '@/lib/incentives/economy.js';
 import { childLaunchDryRun, MAX_LIVE_LAUNCHES_PER_USER } from '@/lib/incentives/launch-policy.js';
@@ -14,6 +15,7 @@ import { readSession } from '@/lib/session';
 /**
  * Signed-in launcher: provision a child sub-project with incentives auto-wired.
  * Reward only after successful live (non-dry-run) provisioning.
+ * Never returns child Slyk apiKey / ownerPassword.
  */
 export async function POST(req: Request) {
   const session = readSession(req);
@@ -65,6 +67,8 @@ export async function POST(req: Request) {
       personKey: typeof body.personKey === 'string' ? body.personKey : session.email,
     });
 
+    const safe = publicProvisionResult(result);
+
     let reward = null;
     let upside = null;
     // Award only after successful live provisioning (not dry-run).
@@ -72,7 +76,7 @@ export async function POST(req: Request) {
       if (!session.primaryWalletId) {
         return Response.json(
           {
-            ...result,
+            ...safe,
             reward: null,
             warning: 'Sub-project provisioned but reward deferred — wallet required.',
           },
@@ -99,7 +103,7 @@ export async function POST(req: Request) {
 
     return Response.json(
       {
-        ...result,
+        ...safe,
         dryRun,
         reward,
         upside,
