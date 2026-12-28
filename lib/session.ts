@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export const SESSION_COOKIE = 'optimism_session';
+/** @deprecated prefer sessionAudience() — children sign for their own tenant. */
 export const SESSION_AUDIENCE = 'optimism';
 export const SESSION_MAX_AGE = 60 * 60 * 24 * 30;
 
@@ -18,6 +19,20 @@ export type OptimismSession = {
   expiresAt?: number;
 };
 
+/**
+ * Session audience is the Slyk tenant slug for this host.
+ * Launcher: optimism. Child Lambda: FSG_SLYK_DOMAIN_SLUG / child FSG_PROJECT.
+ */
+export function sessionAudience(): string {
+  const slug = String(process.env.FSG_SLYK_DOMAIN_SLUG || '').trim().toLowerCase();
+  if (slug) return slug;
+  const explicit = String(process.env.FSG_SESSION_AUDIENCE || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const project = String(process.env.FSG_PROJECT || '').trim().toLowerCase();
+  if (project && project !== 'optimism-project') return project;
+  return 'optimism';
+}
+
 function secret() {
   const value = process.env.OPTIMISM_SESSION_SECRET;
   if (!value || Buffer.byteLength(value) < 32) {
@@ -30,8 +45,8 @@ function secret() {
   return value;
 }
 
-function signature(body: string) {
-  return createHmac('sha256', secret()).update(`${SESSION_AUDIENCE}:${body}`).digest();
+function signature(body: string, audience = sessionAudience()) {
+  return createHmac('sha256', secret()).update(`${audience}:${body}`).digest();
 }
 
 function secureSuffix() {
@@ -49,14 +64,15 @@ function parseSignedCookieRaw(raw: string): OptimismSession | null {
     ) {
       return null;
     }
+    const audience = sessionAudience();
     const actual = Buffer.from(parts[1], 'base64url');
-    const expected = signature(parts[0]);
+    const expected = signature(parts[0], audience);
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
     const session = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as OptimismSession;
     const now = Math.floor(Date.now() / 1000);
     if (
       session.sessionVersion !== 1 ||
-      session.audience !== SESSION_AUDIENCE ||
+      session.audience !== audience ||
       !Number.isSafeInteger(session.issuedAt) ||
       !Number.isSafeInteger(session.expiresAt) ||
       session.issuedAt! > now + 60 ||
@@ -98,17 +114,18 @@ function sealSession(session: OptimismSession): string {
   if (typeof session?.userId !== 'string' || !session.userId || typeof session.token !== 'string' || !session.token) {
     throw new Error('A provider-authenticated identity is required');
   }
+  const audience = sessionAudience();
   const issuedAt = Math.floor(Date.now() / 1000);
   const body = Buffer.from(
     JSON.stringify({
       ...session,
       sessionVersion: 1,
-      audience: SESSION_AUDIENCE,
+      audience,
       issuedAt,
       expiresAt: issuedAt + SESSION_MAX_AGE,
     }),
   ).toString('base64url');
-  return `${body}.${signature(body).toString('base64url')}`;
+  return `${body}.${signature(body, audience).toString('base64url')}`;
 }
 
 /** Returns a full Set-Cookie header value for Next.js `Response` headers. */

@@ -37,6 +37,10 @@ test('deploy script exists and aborts on secret read failures other than not-fou
   assert.match(src, /sqs:SendMessage/);
   assert.match(src, /fsg-provision-jobs/);
   assert.match(src, /FSG_SLYK_REWARD_ASSET_CODE/);
+  assert.match(src, /fsg-children/);
+  assert.match(src, /UploadChildArtifacts/);
+  assert.match(src, /ReadChildRuntimeSecrets/);
+  assert.match(src, /publishChildTemplate|zipChildTemplateArtifact/);
   assert.doesNotMatch(src, /console\.log\([^)]*SecretString/);
   const template = readFileSync(join(ROOT, 'infra/aws/template.yaml'), 'utf8');
   assert.match(template, /FSG_PROVISION_QUEUE_URL/);
@@ -54,14 +58,19 @@ test('runtime secrets loader and instrumentation exist for Next Lambda', () => {
   assert.match(loader, /STRIPE_WEBHOOK_SECRET/);
   assert.match(loader, /STRIPE_CONNECT_WEBHOOK_SECRET/);
   assert.match(loader, /webhookSecretsFingerprint|missingWebhookSecrets|WEBHOOK_SECRET_KEYS/);
+  assert.match(loader, /FSG_RUNTIME_SECRET_ID/);
   const runtime = readFileSync(join(ROOT, 'lib/fsg-runtime.ts'), 'utf8');
   assert.match(runtime, /__FSG_WEBHOOK_SIG/);
   assert.match(runtime, /STRIPE_CONNECT_WEBHOOK_SECRET/);
+  assert.match(runtime, /FSG_RUNTIME_SECRET_ID/);
   const instru = readFileSync(join(ROOT, 'instrumentation.ts'), 'utf8');
   assert.match(instru, /loadRuntimeSecrets/);
   const settle = readFileSync(join(ROOT, 'scripts/deploy-aws.mjs'), 'utf8');
   assert.match(settle, /runPeriodicSettlement/);
   assert.match(settle, /PutSecretValue/);
+  const artifact = readFileSync(join(ROOT, 'lib/child-artifact.js'), 'utf8');
+  assert.match(artifact, /run\.sh/);
+  assert.match(artifact, /fsg-children\/_template/);
 });
 
 test('loadRuntimeSecrets reloads when Connect webhook secret is missing', async () => {

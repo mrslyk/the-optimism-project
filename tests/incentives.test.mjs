@@ -1264,6 +1264,7 @@ test('launch queue enqueues child provision with complete callback', async () =>
     requestedBy: 'user-1',
     completeUrl: 'https://launcher.example/api/fsg/child-complete',
     completeToken: 'tok_test',
+    hosting: { mode: 'hybrid', artifactKey: 'lambda.zip', handler: 'run.sh' },
   });
   assert.equal(result.ok, true);
   assert.equal(result.status, 202);
@@ -1273,11 +1274,89 @@ test('launch queue enqueues child provision with complete callback', async () =>
   assert.equal(sent[0].kind, 'child_launch');
   assert.equal(sent[0].launcher, 'optimism-project');
   assert.equal(sent[0].completeToken, 'tok_test');
+  assert.equal(sent[0].hosting?.mode, 'hybrid');
+  assert.equal(sent[0].hosting?.artifactKey, 'lambda.zip');
+  assert.equal(sent[0].hosting?.handler, 'run.sh');
   void store;
+});
+
+test('validateChildRequest preserves Lambda handler for hybrid children', async () => {
+  const { validateChildRequest } = await import('../lib/fsg/launch-queue.js');
+  const valid = validateChildRequest({
+    launcher: 'optimism-project',
+    child: 'hope-quest',
+    hosting: { mode: 'hybrid', artifactKey: 'lambda.zip', handler: 'run.sh' },
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.hosting.handler, 'run.sh');
+  assert.equal(valid.hosting.artifactKey, 'lambda.zip');
+});
+
+test('syncChildSlykFromRuntimeSecret persists worker-written SLYK_API_KEY', async () => {
+  const store = createMemoryStore();
+  const secrets = new Map([
+    [
+      'fsg/hope-quest/runtime',
+      {
+        SLYK_API_KEY: 'child_runtime_key',
+        FSG_SLYK_REWARD_ASSET_CODE: 'hopequestcoin',
+        OPTIMISM_SESSION_SECRET: 'x'.repeat(48),
+      },
+    ],
+  ]);
+  const fsg = {
+    store,
+    secrets: {
+      async loadRuntimeSecrets({ project, secretId }) {
+        const id = secretId || `fsg/${project}/runtime`;
+        const values = secrets.get(id);
+        if (!values) return { values: {} };
+        return { values };
+      },
+    },
+  };
+  const { syncChildSlykFromRuntimeSecret } = await import('../lib/incentives/child-slyk.js');
+  const out = await syncChildSlykFromRuntimeSecret(fsg, 'hope-quest');
+  assert.equal(out.ok, true);
+  const row = await store.getItem(MAIN_TENANT, 'child_slyk', 'hope-quest');
+  assert.equal(row.apiKey, 'child_runtime_key');
+  assert.equal(row.rewardAssetCode, 'hopequestcoin');
+});
+
+test('pending rewards stay pending when grant fails', async () => {
+  const store = createMemoryStore();
+  await queuePendingReward(store, {
+    kind: 'referral_signup',
+    claimId: 'referral:fail:by:ref',
+    beneficiaryUserId: 'ref',
+    beneficiaryWalletId: 'w_ref',
+    referredUserId: 'new',
+    amount: 50,
+  });
+  const fsg = {
+    store,
+    config: { slyk: { apiKey: 'k', domainSlug: 'optimism' } },
+  };
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('slyk down');
+  };
+  try {
+    const result = await settlePendingRewardsForUser(fsg, {
+      referredUserId: 'new',
+      referredVerified: true,
+    });
+    const row = await store.getItem(MAIN_TENANT, 'pending_reward', 'referral:fail:by:ref');
+    assert.equal(row.status, 'pending_verification');
+    assert.ok(!result.settled?.some((s) => s.claimId === 'referral:fail:by:ref'));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test('contribute and launch reward kinds remain defined', () => {
   assert.equal(REWARD_AMOUNTS.contribute, 25);
   assert.equal(REWARD_AMOUNTS.launch_subproject, 100);
   assert.equal(REWARD_AMOUNTS.attract_user, 25);
+  assert.equal(REWARD_AMOUNTS.complete_task, 10);
 });

@@ -38,7 +38,7 @@
     "stripe": "^16.0.0"
   },
   "fsgKit": {
-    "commit": "de9e9ca",
+    "commit": "63dc6fe",
     "source": "mrslyk/fsg-kit#main",
     "slykTenant": "optimism.slyk.io"
   },

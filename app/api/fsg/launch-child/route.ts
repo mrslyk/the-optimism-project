@@ -6,13 +6,15 @@ import {
   siteOrigin,
 } from '@/lib/fsg-runtime';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
+import { copyChildArtifactFromTemplate, defaultChildHosting } from '@/lib/child-artifact.js';
 import { childLaunchDryRun, MAX_LIVE_LAUNCHES_PER_USER } from '@/lib/incentives/launch-policy.js';
 import { readSession } from '@/lib/session';
 
 /**
  * Signed-in launcher: enqueue a child sub-project on the shared fsg-slyk-provision queue.
- * The ops-host worker provisions (cluster managers + hosting). Launch reward settles on
- * POST /api/fsg/child-complete after the worker reports success — never from this route.
+ * Copies the published child Lambda artifact (including frontend) to
+ * fsg-children/<child>/lambda.zip and passes handler run.sh for hybrid hosting.
+ * Launch reward settles on POST /api/fsg/child-complete after the worker reports succeeded.
  * Never returns child Slyk apiKey / ownerPassword.
  */
 export async function POST(req: Request) {
@@ -60,8 +62,9 @@ export async function POST(req: Request) {
         project,
         pending: false,
         reward: null,
+        hosting: defaultChildHosting(),
         incentivesNote:
-          'Dry-run plan only — live launches enqueue to fsg-slyk-provision; reward after worker completion.',
+          'Dry-run plan only — live launches copy the child artifact then enqueue to fsg-slyk-provision; reward after worker succeeded.',
       });
     }
 
@@ -75,7 +78,26 @@ export async function POST(req: Request) {
       );
     }
 
+    const bucket = fsg.config?.aws?.bucket || process.env.FSG_S3_BUCKET;
+    if (!bucket) {
+      return Response.json(
+        { error: 'Launcher artifact bucket not configured', code: 'artifact_bucket_missing' },
+        { status: 503 },
+      );
+    }
+
+    const { S3Client } = await import('@aws-sdk/client-s3');
+    const s3 = new S3Client({
+      region: fsg.config?.aws?.region || process.env.FSG_AWS_REGION || 'us-west-2',
+    });
+    const artifact = await copyChildArtifactFromTemplate({
+      s3Client: s3,
+      bucket,
+      child: project,
+    });
+
     const completeToken = randomBytes(24).toString('base64url');
+    // Prefer CloudFront origin so the worker callback hits the live distribution.
     const origin = siteOrigin(req);
     const completeUrl = `${origin}/api/fsg/child-complete`;
 
@@ -83,7 +105,7 @@ export async function POST(req: Request) {
       child: project,
       name: businessName,
       businessName,
-      hosting: typeof body.hosting === 'object' && body.hosting ? body.hosting : { mode: 'hybrid' },
+      hosting: defaultChildHosting(),
       requestedBy: session.userId,
       completeUrl,
       completeToken,
@@ -102,6 +124,7 @@ export async function POST(req: Request) {
       launcherUserId: session.userId,
       status: result.job?.status || 'queued',
       requestId: result.job?.requestId || null,
+      artifactKey: artifact.destKey,
       updatedAt: new Date().toISOString(),
       createdAt: new Date().toISOString(),
     });
@@ -114,9 +137,10 @@ export async function POST(req: Request) {
         project,
         job: result.job,
         duplicate: Boolean(result.duplicate),
+        hosting: defaultChildHosting(),
         reward: null,
         incentivesNote:
-          'Child launch queued on fsg-slyk-provision. Launch reward and upside settle after the ops-host worker calls child-complete.',
+          'Child launch queued on fsg-slyk-provision. Launch reward and upside settle after the ops-host worker calls child-complete with status succeeded.',
       },
       { status: result.status || 202 },
     );

@@ -327,6 +327,16 @@ async function ensureRuntimePermissions(iam, secretArn) {
           `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}-*`,
         ],
       },
+      // Completion callback reads worker-written child runtime secrets (SLYK_API_KEY).
+      {
+        Sid: 'ReadChildRuntimeSecrets',
+        Effect: 'Allow',
+        Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        Resource: [
+          `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:fsg/*/runtime`,
+          `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:fsg/*/runtime-*`,
+        ],
+      },
       {
         Sid: 'CloudWatchLogs',
         Effect: 'Allow',
@@ -392,6 +402,13 @@ async function ensureRuntimePermissions(iam, secretArn) {
             'dynamodb:LeadingKeys': ['T#optimism-project'],
           },
         },
+      },
+      // Publish/copy complete child Lambda zips (standalone + frontend) for hybrid hosting.
+      {
+        Sid: 'UploadChildArtifacts',
+        Effect: 'Allow',
+        Action: ['s3:PutObject', 's3:GetObject'],
+        Resource: [`arn:aws:s3:::${DATA_BUCKET}/fsg-children/*`],
       },
     ],
   };
@@ -510,6 +527,51 @@ exec node --import ./secrets-bootstrap.mjs server.js
     ),
   );
   log(`Packaged ${PACKAGE_DIR}`);
+}
+
+/**
+ * Zip the standalone package (includes .next/static + public + run.sh) for child hybrid hosting.
+ */
+function zipChildTemplateArtifact() {
+  if (!existsSync(PACKAGE_DIR)) {
+    throw new Error(`Missing package dir ${PACKAGE_DIR}; build before zipping child template`);
+  }
+  if (!existsSync(join(PACKAGE_DIR, 'run.sh'))) {
+    throw new Error('Child template requires run.sh at package root (Lambda handler)');
+  }
+  const zipPath = join(ROOT, '.aws-child-lambda.zip');
+  rmSync(zipPath, { force: true });
+  // Lambda zip root must be the package contents (run.sh at zip root).
+  const res = spawnSync('zip', ['-qr', zipPath, '.'], {
+    cwd: PACKAGE_DIR,
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    throw new Error(`zip child template failed: ${res.stderr || res.stdout || res.status}`);
+  }
+  log(`Zipped child template artifact ${zipPath}`);
+  return zipPath;
+}
+
+async function publishChildTemplate(s3, zipPath) {
+  const { publishChildTemplateArtifact } = await import('../lib/child-artifact.js');
+  if (!LIVE) {
+    log(`[dry-run] would publish child template to s3://${DATA_BUCKET}/fsg-children/_template/lambda.zip`);
+    return publishChildTemplateArtifact({
+      s3Client: s3,
+      bucket: DATA_BUCKET,
+      zipPath,
+      dryRun: true,
+    });
+  }
+  const out = await publishChildTemplateArtifact({
+    s3Client: s3,
+    bucket: DATA_BUCKET,
+    zipPath,
+    dryRun: false,
+  });
+  log(`Published child template s3://${out.bucket}/${out.key} (${out.bytes} bytes)`);
+  return out;
 }
 
 async function uploadPublicAssets(s3) {
@@ -813,13 +875,20 @@ async function migrateCloudflareAppData() {
 
 async function main() {
   log(`deploy-aws (${LIVE ? 'LIVE' : 'dry-run'}) project=${OPTIMISM_HOSTING.project} slyk=${OPTIMISM_HOSTING.slykDomain}`);
+  let childZipPath = null;
   if (process.env.SKIP_BUILD === '1') {
     log('SKIP_BUILD=1 — packaging skipped (tests)');
   } else {
     buildPackage();
+    childZipPath = zipChildTemplateArtifact();
   }
 
   if (!LIVE) {
+    if (childZipPath) {
+      await publishChildTemplate(null, childZipPath);
+    } else {
+      log('[dry-run] would publish child template to s3://…/fsg-children/_template/lambda.zip after build');
+    }
     await migrateCloudflareAppData();
     log('Dry-run complete. Set DEPLOY_AWS=1 to apply (operator-owned).');
     return;
@@ -846,6 +915,8 @@ async function main() {
     stack = await deployStack(stack.cloudFrontDomain, secret.arn);
   }
   await uploadPublicAssets(s3);
+  if (!childZipPath) childZipPath = zipChildTemplateArtifact();
+  await publishChildTemplate(s3, childZipPath);
   await invalidate(stack.distributionId);
   await ensureStripeWebhook(sm, stack.cloudFrontDomain);
   log(`Done. CloudFront=${stack.cloudFrontDomain || '(pending)'} API=${stack.apiEndpoint || ''}`);

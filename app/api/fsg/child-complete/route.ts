@@ -2,14 +2,14 @@ import { field, readJson } from '@/lib/fsg/optimism-http';
 import { fsgFailure, optimismFsg, readBearer } from '@/lib/fsg-runtime';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
 import { REWARD_AMOUNTS } from '@/lib/incentives/economy.js';
+import { syncChildSlykFromRuntimeSecret } from '@/lib/incentives/child-slyk.js';
 import { optimismIncentives } from '@/lib/incentives/runtime.js';
 import { createSlykApiClient } from '@/lib/slyk-client.js';
 
 /**
  * Authenticated completion callback from the ops-host worker after a child is ready.
- * Awards the launcher launch_subproject reward via idempotent master-wallet transfer.
- * Also persists child_slyk credentials on the launcher registry when the worker
- * already wrote them during provision (best-effort load from job metadata / store).
+ * Awards the launcher launch_subproject reward only when the job status is succeeded.
+ * Syncs child_slyk from the worker-written child runtime secret (SLYK_API_KEY).
  */
 export async function POST(req: Request) {
   try {
@@ -38,15 +38,15 @@ export async function POST(req: Request) {
       return Response.json({ error: 'completion token or admin required', code: 'auth_required' }, { status: 401 });
     }
 
-    if (job.status === 'failed' || job.status === 'rejected') {
+    if (job.status !== 'succeeded') {
       return Response.json(
-        { error: `child status is ${job.status}; reward not paid`, code: 'child_not_succeeded' },
-        { status: 409 },
-      );
-    }
-    if (!['running', 'succeeded'].includes(job.status)) {
-      return Response.json(
-        { error: `child status is ${job.status}`, code: 'child_not_ready' },
+        {
+          error: `child status is ${job.status}; reward paid only after succeeded`,
+          code:
+            job.status === 'failed' || job.status === 'rejected'
+              ? 'child_not_succeeded'
+              : 'child_not_ready',
+        },
         { status: 409 },
       );
     }
@@ -59,13 +59,20 @@ export async function POST(req: Request) {
       );
     }
 
-    // Ensure launcher ownership + optional child Slyk creds are on the registry.
+    // Sync child Slyk credentials from the worker-written runtime secret (scoped GetSecretValue).
+    const childSlyk = await syncChildSlykFromRuntimeSecret(fsg, child).catch((err: Error & { code?: string }) => ({
+      ok: false,
+      code: err.code || 'child_slyk_sync_failed',
+      error: err.message,
+    }));
+
     await fsg.store.putItem(MAIN_TENANT, 'child_project', child, {
       project: child,
       launcherUserId: requestedBy,
       status: job.status,
       httpsUrl: body.httpsUrl || job.httpsUrl || null,
       tenant: body.tenant || job.tenant || null,
+      rewardAssetCode: (childSlyk as { rewardAssetCode?: string })?.rewardAssetCode || null,
       updatedAt: new Date().toISOString(),
     });
 
@@ -90,6 +97,7 @@ export async function POST(req: Request) {
           error: 'Launcher wallet required to settle launch reward',
           child,
           requestedBy,
+          childSlyk: childSlyk?.ok ? { ok: true, apiKeyPresent: true } : childSlyk,
         },
         { status: 502 },
       );
@@ -115,6 +123,7 @@ export async function POST(req: Request) {
           code: grant.code || 'launch_reward_failed',
           error: grant.error || 'launch reward failed',
           launchReward: grant,
+          childSlyk: childSlyk?.ok ? { ok: true, apiKeyPresent: true } : childSlyk,
         },
         { status: 502 },
       );
@@ -133,6 +142,9 @@ export async function POST(req: Request) {
         participantId: requestedBy,
       },
       upside: grant.upside,
+      childSlyk: childSlyk?.ok
+        ? { ok: true, apiKeyPresent: true, rewardAssetCode: (childSlyk as { rewardAssetCode?: string }).rewardAssetCode }
+        : childSlyk,
     });
   } catch (e) {
     return fsgFailure(e);

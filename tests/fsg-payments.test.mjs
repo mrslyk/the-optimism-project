@@ -407,9 +407,9 @@ async function kit(opts = {}) {
   return { fsg, stripe, mailer, slykClient, awsClients, secretsClient, store };
 }
 
-test('vendored kit pin is fsg-kit de9e9ca', () => {
+test('vendored kit pin is fsg-kit 63dc6fe', () => {
   const version = readFileSync(join(ROOT, 'lib/fsg/VERSION'), 'utf8').trim();
-  assert.equal(version, 'de9e9ca');
+  assert.equal(version, '63dc6fe');
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.fsgKit.commit, version);
   assert.equal(pkg.fsgKit.slykTenant, 'optimism.slyk.io');

@@ -17,6 +17,7 @@
 /.next/
 /.vinext/
 /.aws-next/
+/.aws-child-lambda.zip
 /out/
 
 # misc

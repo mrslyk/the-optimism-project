@@ -9,6 +9,7 @@ import {
   SESSION_COOKIE,
   clearSessionCookieValue,
   readSessionFromCookieHeader,
+  sessionAudience,
   writeSessionCookieValue,
 } from '../lib/session.ts';
 import { MAIN_TENANT } from '../lib/fsg/tenant.js';
@@ -93,6 +94,29 @@ test('missing or weak OPTIMISM_SESSION_SECRET never establishes identity', () =>
 
 test('logout clears the optimism_session cookie', () => {
   assert.match(clearSessionCookieValue(), /Max-Age=0/);
+});
+
+test('session audience follows child Slyk tenant slug', () => {
+  const prev = {
+    FSG_SLYK_DOMAIN_SLUG: process.env.FSG_SLYK_DOMAIN_SLUG,
+    FSG_PROJECT: process.env.FSG_PROJECT,
+  };
+  try {
+    delete process.env.FSG_SLYK_DOMAIN_SLUG;
+    delete process.env.FSG_PROJECT;
+    assert.equal(sessionAudience(), 'optimism');
+    process.env.FSG_SLYK_DOMAIN_SLUG = 'hope-quest';
+    assert.equal(sessionAudience(), 'hope-quest');
+    const header = cookieHeaderFromWrite();
+    assert.equal(readSessionFromCookieHeader(header)?.userId, identity.userId);
+    process.env.FSG_SLYK_DOMAIN_SLUG = 'other-child';
+    assert.equal(readSessionFromCookieHeader(header), null);
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
 
 test('application groups persist via optimismFsg memory store without Slyk /groups', async () => {

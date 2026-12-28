@@ -7,11 +7,12 @@ import {
   slykList,
   slykRequest,
 } from '@/lib/slyk-client.js';
-import { optimismFsg, siteOrigin } from '@/lib/fsg-runtime';
+import { hostProjectSlug, isLauncherHost, optimismFsg, siteOrigin } from '@/lib/fsg-runtime';
 import { MAIN_TENANT } from '@/lib/fsg/tenant.js';
 import { economyMeta } from '@/lib/incentives/economy.js';
 import { settlePendingRewardsForUser } from '@/lib/incentives/pending-rewards.js';
 import { optimismIncentives } from '@/lib/incentives/runtime.js';
+import { grantCompleteProfileReward } from '@/lib/incentives/verified-tasks.js';
 import { readSession } from '@/lib/session';
 
 function setting(settings: { code?: string; value?: unknown }[], code: string) {
@@ -42,9 +43,11 @@ export async function GET(req: Request) {
     const userId = String(user.id ?? session.userId);
     const walletId = (user.primaryWalletId as string | undefined) || session.primaryWalletId;
     const balances = walletId ? await getWalletBalances(walletId, { token: session.token }) : [];
+    const launcherHost = isLauncherHost();
+    const projectSlug = hostProjectSlug();
     const reward = rewardAssetCode();
     const symbol = rewardAssetSymbol();
-    const economy = economyMeta({ projectSlug: 'optimism', isLauncher: true });
+    const economy = economyMeta({ projectSlug, isLauncher: launcherHost });
     const verified = await resolveUserVerified(user, userId);
 
     let referral = {
@@ -89,7 +92,26 @@ export async function GET(req: Request) {
       pendingSettled = null;
     }
 
-    const incentives = await optimismIncentives(fsg, { tenant: MAIN_TENANT, isLauncher: true });
+    let profileReward = null;
+    try {
+      profileReward = await grantCompleteProfileReward(fsg, {
+        user,
+        userId,
+        walletId,
+        verified: Boolean(verified),
+        projectSlug,
+        isLauncher: launcherHost,
+      });
+      if (profileReward?.skipped) profileReward = null;
+    } catch {
+      profileReward = null;
+    }
+
+    const incentives = await optimismIncentives(fsg, {
+      tenant: launcherHost ? MAIN_TENANT : projectSlug,
+      projectSlug,
+      isLauncher: launcherHost,
+    });
     const upside = await incentives.upside.summary(session.userId);
 
     const origin = siteOrigin().replace(/\/$/, '');
@@ -175,6 +197,15 @@ export async function GET(req: Request) {
       invite,
       childProjects,
       pendingRewardsSettled: pendingSettled?.settled || [],
+      profileReward: profileReward
+        ? {
+            ok: Boolean(profileReward.ok),
+            alreadyClaimed: Boolean(profileReward.alreadyClaimed),
+            amount: profileReward.amount,
+            claimId: profileReward.claimId,
+          }
+        : null,
+      host: { project: projectSlug, isLauncher: launcherHost },
     });
   } catch (err) {
     const e = err as { status?: number; message?: string };

@@ -1,5 +1,5 @@
 /**
- * Optimism bridge over vendored fsg-kit @de9e9ca (marketplace SlykPay + shared provision queue).
+ * Optimism bridge over vendored fsg-kit @63dc6fe (marketplace SlykPay + shared provision queue).
  * Production target: AWS us-west-2 — private S3, CloudFront, Lambda, API Gateway.
  * Credentials live in Secrets Manager; Lambda uses role credentials (no long-lived IAM user keys).
  * Child launches enqueue to fsg-slyk-provision; the ops-host worker provisions.
@@ -76,11 +76,32 @@ export function setFsgForTests(fsg: unknown) {
 
 async function ensureSecretsLoaded() {
   if (process.env.FSG_STORE === 'memory' || process.env.NODE_ENV === 'test') return;
-  if (!process.env.FSG_SECRETS_ARN && !process.env.FSG_SECRETS_MANAGER_ARN && !process.env.FSG_SECRETS_NAME) {
+  if (
+    !process.env.FSG_SECRETS_ARN
+    && !process.env.FSG_SECRETS_MANAGER_ARN
+    && !process.env.FSG_SECRETS_NAME
+    && !process.env.FSG_RUNTIME_SECRET_ID
+  ) {
     return;
   }
   const { ensureRuntimeSecrets } = await import('./load-runtime-secrets.js');
   await ensureRuntimeSecrets();
+}
+
+/** True when this Lambda is the optimism-project launcher (not a hosted child). */
+export function isLauncherHost() {
+  const project = String(process.env.FSG_PROJECT || OPTIMISM_PROJECT).trim().toLowerCase();
+  const launcher = String(process.env.FSG_LAUNCHER || project).trim().toLowerCase();
+  return project === OPTIMISM_PROJECT || project === launcher || project === OPTIMISM_SLYK_DOMAIN;
+}
+
+/** Slyk / session tenant for this host. */
+export function hostProjectSlug() {
+  const slug = String(process.env.FSG_SLYK_DOMAIN_SLUG || '').trim().toLowerCase();
+  if (slug) return slug;
+  const project = String(process.env.FSG_PROJECT || '').trim().toLowerCase();
+  if (project && project !== OPTIMISM_PROJECT) return project;
+  return OPTIMISM_SLYK_DOMAIN;
 }
 
 export async function optimismFsg(opts: { memory?: boolean; env?: Record<string, string | undefined> } = {}) {
