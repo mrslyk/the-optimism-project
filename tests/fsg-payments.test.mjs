@@ -964,11 +964,17 @@ test('real create-or-reuse provision (fakes) binds Optimism Express and reuses A
       }
       if (u.includes('/assets') && init.method === 'POST') {
         const body = JSON.parse(init.body || '{}');
+        assert.equal(body.type, 'custom');
+        assert.equal(body.custom, undefined);
+        assert.ok(body.code && body.name && body.symbol);
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ data: { code: body.code, symbol: body.symbol } }),
+          text: async () => JSON.stringify({ data: { ...body } }),
         };
+      }
+      if (u.includes('/assets') && (!init.method || init.method === 'GET') && !u.includes('/assets/')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
       }
       if (u.includes('/tasks') && (!init.method || init.method === 'GET')) {
         return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };

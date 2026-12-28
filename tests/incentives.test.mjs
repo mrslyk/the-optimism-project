@@ -104,26 +104,48 @@ function fakeChildSlykApi() {
       return hit;
     },
     async createTask(body) {
-      const row = { id: `task_${tasks.length + 1}`, ...body };
+      const { assertSlykTaskCreateBody } = await import('../lib/slyk-client.js');
+      const payload = assertSlykTaskCreateBody(body);
+      assert.equal(Object.keys(payload).sort().join(','), 'amount,description,name,type');
+      const row = { id: `task_${tasks.length + 1}`, ...payload };
       tasks.push(row);
       return row;
     },
     async completeTask(taskId, body) {
       return { id: taskId, completed: true, userId: body?.userId };
     },
+    async listAssets() {
+      return [...assets.values()];
+    },
     async ensureAsset(asset) {
       if (assets.has(asset.code)) return { asset: assets.get(asset.code), created: false };
-      const row = { code: asset.code, symbol: asset.symbol, decimalPlaces: 0 };
-      assets.set(asset.code, row);
-      return { asset: row, created: true };
+      const customs = [...assets.values()].filter((a) => a.type === 'custom');
+      if (customs.length === 1) return { asset: customs[0], created: false, reusedExisting: true };
+      const { assertSlykAssetCreateBody } = await import('../lib/slyk-client.js');
+      const payload = assertSlykAssetCreateBody({
+        code: asset.code,
+        name: asset.name || asset.symbol || asset.code,
+        symbol: asset.symbol || String(asset.code).slice(0, 6).toUpperCase(),
+        decimalPlaces: asset.decimalPlaces ?? 0,
+        type: 'custom',
+      });
+      assets.set(payload.code, payload);
+      return { asset: payload, created: true };
     },
     async getAsset(code) {
-      return assets.get(code) || null;
+      const hit = assets.get(code);
+      if (!hit) {
+        const err = new Error('not found');
+        err.status = 404;
+        throw err;
+      }
+      return hit;
     },
     async createAsset(body) {
-      const row = { ...body };
-      assets.set(body.code, row);
-      return row;
+      const { assertSlykAssetCreateBody } = await import('../lib/slyk-client.js');
+      const payload = assertSlykAssetCreateBody(body);
+      assets.set(payload.code, payload);
+      return payload;
     },
     async listUsers({ email } = {}) {
       return users.filter((u) => !email || u.email === email);
@@ -721,6 +743,101 @@ test('lost transfer response reconciles before reopen; lookup failure stays tran
   assert.equal(transferCalls, 1);
 });
 
+test('Slyk task and asset create schemas reject extras', async () => {
+  const { assertSlykTaskCreateBody, assertSlykAssetCreateBody } = await import('../lib/slyk-client.js');
+  assert.deepEqual(
+    assertSlykTaskCreateBody({
+      name: 'Complete profile',
+      description: 'Do the thing',
+      amount: '10',
+      type: 'automatic',
+      title: 'ignored-alias',
+      assetCode: 'must-not-be-sent',
+    }),
+    { name: 'Complete profile', description: 'Do the thing', amount: '10', type: 'automatic' },
+  );
+  assert.throws(
+    () => assertSlykAssetCreateBody({ code: 'x', name: 'X', symbol: 'X', decimalPlaces: 0, custom: true }),
+    /type: .custom.|rejects custom/i,
+  );
+  assert.deepEqual(
+    assertSlykAssetCreateBody({ code: 'hopequest', name: 'Hope', symbol: 'HOPE', decimalPlaces: 0, type: 'custom' }),
+    { code: 'hopequest', name: 'Hope', symbol: 'HOPE', decimalPlaces: 0, type: 'custom' },
+  );
+});
+
+test('failed Slyk transfer can be retried with a new transfer', async () => {
+  const store = createMemoryStore();
+  let transferCalls = 0;
+  const slykTransfer = fakeSlykTransfer();
+  const original = slykTransfer;
+  const wrapped = async (path, body) => {
+    if (String(path).includes('/transfer')) {
+      transferCalls += 1;
+      if (transferCalls === 1) {
+        return { id: 'tx_fail', status: 'failed', externalReference: body.externalReference };
+      }
+    }
+    return original(path, body);
+  };
+  wrapped.transfers = slykTransfer.transfers;
+  wrapped.byId = slykTransfer.byId;
+
+  const findRef = async (ref) => {
+    if (transferCalls >= 1 && ref === 'task:failretry:u1') {
+      // After first attempt, Slyk still has the failed tx under this externalReference.
+      if (transferCalls === 1) return { id: 'tx_fail', status: 'failed', externalReference: ref };
+      // Second attempt creates a new completed transfer; prefer completed in real helper.
+      return null;
+    }
+    return null;
+  };
+
+  const granter = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer: wrapped,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: findRef,
+    getTransaction: async (id) =>
+      id === 'tx_fail' ? { id, status: 'failed' } : { id, status: 'completed' },
+  });
+
+  await assert.rejects(
+    () =>
+      granter.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:failretry:u1',
+        amount: 10,
+      }),
+    /not completed|transfer_incomplete|failed/i,
+  );
+
+  // Simulate: first transfer ended failed and claim reopened.
+  await store.putItem(MAIN_TENANT, 'reward_claim', 'task:failretry:u1', {
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    amount: 10,
+    assetCode: 'optimism',
+    status: 'pending',
+    failedTxId: 'tx_fail',
+  });
+
+  const ok = await granter.grant({
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    claimId: 'task:failretry:u1',
+    amount: 10,
+  });
+  assert.equal(ok.claim.status, 'settled');
+  assert.ok(transferCalls >= 2, 'must send a new transfer after a failed prior');
+});
+
 test('ensureChildParticipant creates verified child user and wallet without emails', async () => {
   const store = createMemoryStore();
   const api = fakeChildSlykApi();
@@ -879,17 +996,25 @@ test('live child provision passes child apikey into ensure (tasks not skipped)',
     }
     if (u.includes('/assets') && init?.method === 'POST') {
       const body = JSON.parse(init.body);
+      assert.equal(body.type, 'custom');
+      assert.equal(body.custom, undefined);
+      assert.ok(body.code && body.name && body.symbol != null);
       return {
         ok: true,
         status: 200,
-        text: async () => JSON.stringify({ data: { code: body.code, symbol: body.symbol } }),
+        text: async () => JSON.stringify({ data: { ...body } }),
       };
+    }
+    if (u.includes('/assets') && (!init?.method || init.method === 'GET') && !/\/assets\/[^/?]+/.test(u)) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
     }
     if (u.includes('/tasks') && (!init?.method || init.method === 'GET') && !u.includes('/complete')) {
       return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
     }
     if (u.includes('/tasks') && init?.method === 'POST' && !u.includes('/complete')) {
       const body = JSON.parse(init.body);
+      assert.deepEqual(Object.keys(body).sort(), ['amount', 'description', 'name', 'type']);
+      assert.equal(body.type, 'automatic');
       createdTasks.push(body);
       return {
         ok: true,

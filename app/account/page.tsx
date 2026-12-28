@@ -1,10 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Footer, Header } from "../site-chrome";
 
 type EarnRow = { kind: string; title: string; description: string; amountLabel: string };
+
+type ChildProject = { project: string; role: "launcher" | "member"; rewardAssetCode?: string | null };
 
 type Me = {
   user: { id: string; email?: string; name?: string; referralCode?: string };
@@ -20,9 +22,10 @@ type Me = {
   economy?: { note?: string; sharePoolPct?: number; hardCap?: number };
   invite?: { referralCode: string; url: string };
   referral?: { earnEnabled: boolean; earnPercentage: number | null };
+  childProjects?: ChildProject[];
 };
 
-type Task = { id: string; title?: string; name?: string; description?: string };
+type Task = { id: string; title?: string; name?: string; description?: string; amount?: string | number };
 
 type Group = { id: string; name: string; memberIds: string[]; members?: { id: string; name?: string }[] };
 
@@ -33,9 +36,17 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+function projectFromLocation(): string {
+  if (typeof window === "undefined") return "optimism";
+  const q = new URLSearchParams(window.location.search).get("project");
+  return (q || "optimism").trim() || "optimism";
+}
+
 export default function AccountPage() {
   const [me, setMe] = useState<Me | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [activeProject, setActiveProject] = useState("optimism");
+  const [projectDraft, setProjectDraft] = useState("");
   const [rewardsNote, setRewardsNote] = useState<string | null>(null);
   const [rewardLabel, setRewardLabel] = useState<string | null>(null);
   const [howToEarn, setHowToEarn] = useState<EarnRow[]>([]);
@@ -48,27 +59,37 @@ export default function AccountPage() {
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
 
+  const childProjects = useMemo(() => me?.childProjects || [], [me]);
+
+  const loadTasks = useCallback(async (project: string) => {
+    const q = project && project !== "optimism" ? `?project=${encodeURIComponent(project)}` : "";
+    const taskRes = await api<{ tasks: Task[]; project?: string }>(`/api/slyk/tasks${q}`);
+    setTasks(taskRes.tasks || []);
+    setActiveProject(taskRes.project || project || "optimism");
+  }, []);
+
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [meRes, taskRes, rewardRes, groupRes] = await Promise.all([
+      const project = projectFromLocation();
+      const [meRes, rewardRes, groupRes] = await Promise.all([
         api<Me>("/api/auth/me"),
-        api<{ tasks: Task[] }>("/api/slyk/tasks"),
         api<{ label: string; note: string; howToEarn?: EarnRow[]; upside?: Me["upside"] }>("/api/slyk/rewards"),
         api<{ groups: Group[] }>("/api/slyk/groups"),
       ]);
       setMe(meRes);
-      setTasks(taskRes.tasks || []);
       setRewardLabel(rewardRes.label || meRes.reward?.label || null);
       setRewardsNote(rewardRes.note);
       setHowToEarn(rewardRes.howToEarn || meRes.howToEarn || []);
       setUpside(rewardRes.upside || meRes.upside || null);
       setGroups(groupRes.groups || []);
+      await loadTasks(project);
+      setProjectDraft(project === "optimism" ? "" : project);
     } catch (err) {
       setMe(null);
       setError(err instanceof Error ? err.message : "Could not load account");
     }
-  }, []);
+  }, [loadTasks]);
 
   useEffect(() => {
     // Client dashboard: fetch account slices after mount.
@@ -76,18 +97,34 @@ export default function AccountPage() {
     void load();
   }, [load]);
 
+  function selectProject(project: string) {
+    const next = project.trim() || "optimism";
+    setActiveProject(next);
+    setProjectDraft(next === "optimism" ? "" : next);
+    const url = new URL(window.location.href);
+    if (next === "optimism") url.searchParams.delete("project");
+    else url.searchParams.set("project", next);
+    window.history.replaceState({}, "", url.toString());
+    void loadTasks(next).catch((err) => setError(err instanceof Error ? err.message : "Could not load tasks"));
+  }
+
   async function completeTask(taskId: string) {
     setBusy(true);
     setFlash(null);
     try {
-      const res = await api<{ reward?: { amount: number; alreadyClaimed?: boolean } }>("/api/slyk/tasks", {
+      const payload: { taskId: string; project?: string } = { taskId };
+      if (activeProject && activeProject !== "optimism") payload.project = activeProject;
+      const res = await api<{
+        reward?: { amount: number; alreadyClaimed?: boolean; paidVia?: string };
+        project?: string;
+      }>("/api/slyk/tasks", {
         method: "POST",
-        body: JSON.stringify({ taskId }),
+        body: JSON.stringify(payload),
       });
       setFlash(
         res.reward?.alreadyClaimed
           ? "Task already counted toward your rewards."
-          : `Earned ${res.reward?.amount ?? ""} reward coins and upside.`,
+          : `Task paid once via Slyk${res.project && res.project !== "optimism" ? ` (${res.project})` : ""}. Upside recorded.`,
       );
       await load();
     } catch (err) {
@@ -133,10 +170,12 @@ export default function AccountPage() {
         dryRun?: boolean;
         reward?: { amount: number; alreadyClaimed?: boolean };
         incentivesNote?: string;
+        project?: string;
       }>("/api/fsg/launch-child", {
         method: "POST",
         body: JSON.stringify({ project: childSlug.trim().toLowerCase() }),
       });
+      const launched = childSlug.trim().toLowerCase();
       setChildSlug("");
       setFlash(
         res.reward?.alreadyClaimed
@@ -144,6 +183,7 @@ export default function AccountPage() {
           : `Sub-project ${res.dryRun ? "planned (dry-run)" : "provisioned"}. ${res.incentivesNote || ""} Reward: ${res.reward?.amount ?? ""}.`,
       );
       await load();
+      if (!res.dryRun) selectProject(launched);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Launch failed");
     } finally {
@@ -194,7 +234,7 @@ export default function AccountPage() {
           <div className="wrap">
             <p className="eyebrow">Your optimism account</p>
             <h1>{me?.user?.name || me?.user?.email || "Account"}</h1>
-            <p>Rewards, upside, tasks, and groups on this launcher — and incentives for every sub-project you launch.</p>
+            <p>Rewards, upside, tasks, and groups on this launcher — and incentives for every sub-project you launch or join.</p>
             <div className="reading-tools">
               <button type="button" onClick={() => void load()} disabled={busy}>
                 Refresh
@@ -264,14 +304,66 @@ export default function AccountPage() {
             </section>
             <section id="tasks">
               <p className="kicker">Tasks</p>
-              <h2>Available tasks</h2>
+              <h2>
+                {activeProject === "optimism" ? "Launcher tasks" : `Tasks · ${activeProject}`}
+              </h2>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginBottom: "1rem" }}>
+                <button
+                  type="button"
+                  className="button button-dark"
+                  disabled={busy || activeProject === "optimism"}
+                  onClick={() => selectProject("optimism")}
+                >
+                  Optimism
+                </button>
+                {childProjects.map((c) => (
+                  <button
+                    key={c.project}
+                    type="button"
+                    className="button"
+                    disabled={busy || activeProject === c.project}
+                    onClick={() => selectProject(c.project)}
+                  >
+                    {c.project}
+                  </button>
+                ))}
+              </div>
+              <form
+                className="contribution-form"
+                style={{ marginBottom: "1.5rem", maxWidth: "420px" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!projectDraft.trim()) return;
+                  selectProject(projectDraft.trim().toLowerCase());
+                }}
+              >
+                <label>
+                  Open a child project by slug
+                  <input
+                    value={projectDraft}
+                    onChange={(e) => setProjectDraft(e.target.value)}
+                    maxLength={80}
+                    pattern="[a-z0-9]+(?:-[a-z0-9]+)*"
+                    placeholder="hope-quest"
+                  />
+                </label>
+                <button type="submit" className="button button-dark" disabled={busy}>
+                  Load child tasks
+                </button>
+              </form>
               {tasks.length === 0 ? (
-                <p>No Slyk tasks are listed yet. Default incentive tasks are provisioned with the project; complete a contribution or launch below meanwhile.</p>
+                <p>
+                  No tasks are listed for <strong>{activeProject}</strong> yet.
+                  {activeProject === "optimism"
+                    ? " Default incentive tasks are provisioned with the project."
+                    : " Open a provisioned child slug above, or launch one below."}
+                </p>
               ) : (
                 <ul>
                   {tasks.map((t) => (
                     <li key={t.id} style={{ marginBottom: "1rem" }}>
                       <strong>{t.title || t.name || t.id}</strong>
+                      {t.amount != null && <p>Pays {String(t.amount)} on completion (Slyk deposits once).</p>}
                       {t.description && <p>{t.description}</p>}
                       <button type="button" className="button button-dark" disabled={busy} onClick={() => void completeTask(t.id)}>
                         Mark complete

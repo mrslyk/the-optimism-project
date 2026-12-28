@@ -8,6 +8,11 @@ import { optimismIncentives } from '@/lib/incentives/runtime.js';
 import { readSession } from '@/lib/session';
 import { createSlykApiClient, slykGet, slykList, slykPost, slykRequest } from '@/lib/slyk-client.js';
 
+function taskAmount(task: Record<string, unknown> | null | undefined) {
+  const n = Math.floor(Number(task?.amount));
+  return Number.isFinite(n) && n > 0 ? n : REWARD_AMOUNTS.complete_task;
+}
+
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
@@ -20,7 +25,11 @@ export async function GET(req: Request) {
       }
       const api = createSlykApiClient({ apiKey: creds.apiKey });
       const tasks = await api.listTasks();
-      return Response.json({ tasks, project, rewardAssetCode: creds.rewardAssetCode || null });
+      return Response.json({
+        tasks,
+        project,
+        rewardAssetCode: creds.rewardAssetCode || null,
+      });
     }
     const tasks = await slykList('/tasks', { page: 1, size: 50 });
     return Response.json({ tasks, project: 'optimism' });
@@ -46,7 +55,6 @@ export async function POST(req: Request) {
 
     const child = project && project !== 'optimism' && project !== MAIN_TENANT ? project : null;
 
-    // Validate session user (and email verification for child rewards).
     const validated = (await slykRequest('POST', '/auth/token/validate', {
       body: { token: session.token },
       token: session.token,
@@ -80,7 +88,6 @@ export async function POST(req: Request) {
       }
       const api = createSlykApiClient({ apiKey: creds.apiKey });
 
-      // Server-verify the task exists on the child tenant before any reward.
       let task: Record<string, unknown>;
       try {
         task = (await api.getTask(taskId)) as Record<string, unknown>;
@@ -95,7 +102,6 @@ export async function POST(req: Request) {
         return Response.json({ error: 'Task not found on child project', code: 'task_not_found' }, { status: 404 });
       }
 
-      // Ensure the real reward asset exists (create-or-reuse) before transferring.
       const assetCode = creds.rewardAssetCode || String(task.assetCode || '');
       if (assetCode) {
         await api.ensureAsset({
@@ -122,7 +128,6 @@ export async function POST(req: Request) {
         if (/already|completed/i.test(e.message || '')) {
           slykAlready = true;
         } else {
-          // Fail closed — no coins/upside without verified completion on the child Slyk.
           return Response.json(
             {
               error: e.message || 'Child task completion failed',
@@ -133,18 +138,20 @@ export async function POST(req: Request) {
         }
       }
 
+      // Slyk task completion already deposits the task amount into defaultBonusAssetCode.
+      // Record durable upside only — do not send a second master transfer.
+      const amount = taskAmount(task);
       const incentives = await optimismIncentives(fsg, {
         tenant: child,
         projectSlug: child,
         isLauncher: false,
       });
       const grant = await incentives.granter.grant({
-        // Upside keyed to launcher identity so account rollup works; coins go to child wallet.
         userId: session.userId,
         walletId: participant.walletId,
         kind: 'complete_task',
         claimId: `task:${child}:${taskId}:user:${session.userId}`,
-        amount: REWARD_AMOUNTS.complete_task,
+        amount,
         description: `Task complete ${taskId} on ${child}`,
         childProject: child,
         meta: {
@@ -152,8 +159,9 @@ export async function POST(req: Request) {
           project: child,
           childUserId: participant.userId,
           slykAlready,
+          paidVia: 'slyk_task_complete',
         },
-        skipTransfer: false,
+        skipTransfer: true,
       });
 
       return Response.json({
@@ -162,21 +170,22 @@ export async function POST(req: Request) {
         result: slykResult,
         alreadyCompleted: slykAlready,
         reward: {
-          amount: grant.claim?.amount ?? REWARD_AMOUNTS.complete_task,
+          amount: grant.claim?.amount ?? amount,
           assetCode: grant.claim?.assetCode || assetCode || null,
           alreadyClaimed: Boolean(grant.alreadyClaimed),
+          paidVia: 'slyk_task_complete',
           claimId: `task:${child}:${taskId}:user:${session.userId}`,
         },
         upside: grant.upside,
       });
     }
 
-    // Launcher tenant path — complete with the signed-in user's token.
-    let slykResult: unknown = null;
-    let slykAlready = false;
+    // Launcher path — Slyk complete pays once; we only track upside.
+    let task: Record<string, unknown> | null = null;
     try {
-      // Confirm task exists before rewarding.
-      await slykGet(`/tasks/${encodeURIComponent(taskId)}`, {}, { token: session.token });
+      task = (await slykGet(`/tasks/${encodeURIComponent(taskId)}`, {}, {
+        token: session.token,
+      })) as Record<string, unknown>;
     } catch (err) {
       const e = err as { status?: number; message?: string };
       return Response.json(
@@ -184,6 +193,9 @@ export async function POST(req: Request) {
         { status: e.status || 404 },
       );
     }
+
+    let slykResult: unknown = null;
+    let slykAlready = false;
     try {
       slykResult = await slykPost(
         `/tasks/${encodeURIComponent(taskId)}/complete`,
@@ -202,13 +214,7 @@ export async function POST(req: Request) {
       }
     }
 
-    if (!session.primaryWalletId) {
-      return Response.json(
-        { error: 'Wallet required to receive reward coins', code: 'wallet_required' },
-        { status: 400 },
-      );
-    }
-
+    const amount = taskAmount(task);
     const fsg = await optimismFsg();
     const incentives = await optimismIncentives(fsg, { tenant: MAIN_TENANT, isLauncher: true });
     const grant = await incentives.granter.grant({
@@ -216,10 +222,10 @@ export async function POST(req: Request) {
       walletId: session.primaryWalletId,
       kind: 'complete_task',
       claimId: `task:${taskId}:user:${session.userId}`,
-      amount: REWARD_AMOUNTS.complete_task,
+      amount,
       description: `Task complete ${taskId}`,
-      meta: { taskId, project: 'optimism', slykAlready },
-      skipTransfer: false,
+      meta: { taskId, project: 'optimism', slykAlready, paidVia: 'slyk_task_complete' },
+      skipTransfer: true,
     });
 
     return Response.json({
@@ -228,9 +234,10 @@ export async function POST(req: Request) {
       result: slykResult,
       alreadyCompleted: slykAlready,
       reward: {
-        amount: grant.claim?.amount ?? REWARD_AMOUNTS.complete_task,
+        amount: grant.claim?.amount ?? amount,
         assetCode: grant.claim?.assetCode || null,
         alreadyClaimed: Boolean(grant.alreadyClaimed),
+        paidVia: 'slyk_task_complete',
         claimId: `task:${taskId}:user:${session.userId}`,
       },
       upside: grant.upside,

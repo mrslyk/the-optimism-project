@@ -101,6 +101,43 @@ export async function GET(req: Request) {
         }
       : null;
 
+    const childProjects: {
+      project: string;
+      role: 'launcher' | 'member';
+      rewardAssetCode?: string | null;
+    }[] = [];
+    const seen = new Set<string>();
+    try {
+      const launched = (await fsg.store.queryItems(MAIN_TENANT, 'child_project')) || [];
+      for (const row of launched) {
+        const project = String(row.project || row.id || '');
+        if (!project || row.launcherUserId !== userId || seen.has(project)) continue;
+        seen.add(project);
+        childProjects.push({
+          project,
+          role: 'launcher',
+          rewardAssetCode: row.rewardAsset?.code || row.rewardAssetCode || null,
+        });
+      }
+      const slyks = (await fsg.store.queryItems(MAIN_TENANT, 'child_slyk')) || [];
+      for (const row of slyks) {
+        const project = String(row.project || row.id || '');
+        if (!project || seen.has(project)) continue;
+        const mapId = `${project}:${userId}`.replace(/[^A-Za-z0-9_.:@-]+/g, '_').slice(0, 128);
+        const part = await fsg.store.getItem(project, 'child_participant', mapId);
+        if (part?.userId) {
+          seen.add(project);
+          childProjects.push({
+            project,
+            role: 'member',
+            rewardAssetCode: row.rewardAssetCode || null,
+          });
+        }
+      }
+    } catch {
+      /* optional */
+    }
+
     return Response.json({
       user: {
         id: userId,
@@ -136,6 +173,7 @@ export async function GET(req: Request) {
       },
       referral,
       invite,
+      childProjects,
       pendingRewardsSettled: pendingSettled?.settled || [],
     });
   } catch (err) {
