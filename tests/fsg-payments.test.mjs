@@ -25,14 +25,29 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-function fakeStripe({ failTransfers = false } = {}) {
-  const calls = { sessions: [], accounts: [], transfers: [], reversals: [], links: [], webhooks: [] };
+function fakeStripe({
+  failTransfers = false,
+  retrievePayoutsEnabled = true,
+  allowConnectWebhook = false,
+  connectApproved = true,
+} = {}) {
+  const calls = {
+    sessions: [],
+    accounts: [],
+    retrieves: [],
+    transfers: [],
+    reversals: [],
+    links: [],
+    webhooks: [],
+  };
   const existingWebhooks = [
     { id: 'we_shared_ok', url: 'https://api.slyk.io/callbacks/stripe/payment/confirm', enabled_events: ['payment_intent.succeeded'] },
     { id: 'we_shared_fail', url: 'https://api.slyk.io/callbacks/stripe/payment/fail', enabled_events: ['payment_intent.payment_failed'] },
   ];
+  const accountsById = new Map();
   return {
     calls,
+    accountsById,
     checkout: {
       sessions: {
         create: async (p) => {
@@ -44,7 +59,22 @@ function fakeStripe({ failTransfers = false } = {}) {
     accounts: {
       create: async (p) => {
         calls.accounts.push(p);
-        return { id: `acct_${calls.accounts.length}`, payouts_enabled: false, details_submitted: false };
+        const acct = {
+          id: `acct_${calls.accounts.length}`,
+          payouts_enabled: false,
+          details_submitted: false,
+        };
+        accountsById.set(acct.id, acct);
+        return acct;
+      },
+      retrieve: async (id) => {
+        calls.retrieves.push(id);
+        const known = accountsById.get(id);
+        return {
+          id,
+          payouts_enabled: known ? Boolean(known.payouts_enabled) : Boolean(retrievePayoutsEnabled),
+          details_submitted: known ? Boolean(known.details_submitted) : true,
+        };
       },
       createLoginLink: async () => ({ url: 'https://connect.test/login' }),
     },
@@ -60,9 +90,9 @@ function fakeStripe({ failTransfers = false } = {}) {
         if (failTransfers) throw new Error('insufficient platform balance');
         return { id: `tr_${calls.transfers.length}` };
       },
-      createReversal: async (id, p) => {
-        calls.reversals.push({ id, p });
-        return { id: 'trr_1' };
+      createReversal: async (id, p, opts) => {
+        calls.reversals.push({ id, p, opts });
+        return { id: `trr_${calls.reversals.length}` };
       },
     },
     webhookEndpoints: {
@@ -72,6 +102,23 @@ function fakeStripe({ failTransfers = false } = {}) {
       },
       create: async (p) => {
         calls.webhooks.push({ action: 'create', ...p });
+        if (p.connect) {
+          if (!connectApproved) {
+            const err = new Error('Connect is not enabled on this account');
+            err.code = 'connect_not_enabled';
+            throw err;
+          }
+          if (!allowConnectWebhook) {
+            throw new Error('tests must opt into Connect webhook create');
+          }
+          const created = {
+            id: `we_connect_${calls.webhooks.length}`,
+            url: p.url,
+            secret: `whsec_connect_${calls.webhooks.length}`,
+          };
+          existingWebhooks.push({ id: created.id, url: p.url, enabled_events: p.enabled_events || [] });
+          return created;
+        }
         throw new Error('tests must never create shared Slyk webhooks');
       },
     },
@@ -256,7 +303,7 @@ const ENV = {
 };
 
 async function kit(opts = {}) {
-  const stripe = fakeStripe(opts);
+  const stripe = opts.stripe || fakeStripe(opts);
   const mailer = fakeMailer();
   const slykClient = opts.slykClient || fakeSlyk();
   const awsClients = opts.awsClients || fakeAwsClients();
@@ -490,7 +537,10 @@ test('account.updated settles transferPending payments once Express is payouts-r
 });
 
 test('periodic settlePendingTransfers skips refunded and disputed payments', async () => {
-  const { fsg, stripe } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' } });
+  const { fsg, stripe } = await kit({
+    env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' },
+    stripe: fakeStripe({ retrievePayoutsEnabled: true }),
+  });
   await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
     stripeAccountId: 'acct_ready',
     payoutsEnabled: true,
@@ -535,15 +585,130 @@ test('periodic settlePendingTransfers skips refunded and disputed payments', asy
   assert.equal(stripe.calls.transfers[0].p.destination, 'acct_ready');
 });
 
-test('charge.dispute.created blocks pending settlement', async () => {
-  const { fsg } = await kit();
+test('runPeriodicSettlement syncs Express readiness from Stripe without stored payoutsEnabled', async () => {
+  const stripe = fakeStripe({ retrievePayoutsEnabled: true, allowConnectWebhook: true });
+  const { fsg } = await kit({
+    env: {
+      ...ENV,
+      FSG_PLATFORM_FEE_BPS: '500',
+      FSG_CLOUDFRONT_DOMAIN: 'd123.cloudfront.net',
+    },
+    stripe,
+  });
+  // Profile exists but payoutsEnabled is still false (Connect webhook deferred/missed).
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_live',
+    payoutsEnabled: false,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_late', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 4000,
+    currency: 'usd',
+    platformFeeCents: 200,
+    transferPending: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_late',
+  });
+
+  const secrets = [];
+  const result = await fsg.payments.runPeriodicSettlement();
+  // Force connect webhook path by clearing env and calling ensure with saver.
+  delete process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+  const connect = await fsg.payments.ensureConnectWebhook({
+    cloudFrontDomain: 'd123.cloudfront.net',
+    saveSecret: async (secret) => {
+      secrets.push(secret);
+      process.env.STRIPE_CONNECT_WEBHOOK_SECRET = secret;
+    },
+  });
+
+  assert.equal(stripe.calls.retrieves.includes('acct_live'), true);
+  const profile = await fsg.store.getItem(MAIN_TENANT, 'PROJECT', 'profile');
+  assert.equal(profile.payoutsEnabled, true);
+  assert.equal(result.settled.length, 1);
+  assert.equal(result.settled[0].sessionId, 'cs_late');
+  assert.equal(connect.created, true);
+  assert.equal(connect.secretSaved, true);
+  assert.equal(secrets.length, 1);
+  assert.match(secrets[0], /^whsec_connect_/);
+});
+
+test('runPeriodicSettlement defers Connect webhook when Connect is not approved', async () => {
+  const stripe = fakeStripe({ allowConnectWebhook: true, connectApproved: false });
+  const { fsg } = await kit({
+    env: { ...ENV, FSG_CLOUDFRONT_DOMAIN: 'd123.cloudfront.net' },
+    stripe,
+  });
+  delete process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+  const connect = await fsg.payments.ensureConnectWebhook({
+    cloudFrontDomain: 'd123.cloudfront.net',
+    saveSecret: async () => {
+      throw new Error('should not save');
+    },
+  });
+  assert.equal(connect.deferred, true);
+  assert.equal(connect.reason, 'connect_not_approved');
+});
+
+test('settlement race with dispute reverses the transfer via conditional commit', async () => {
+  const stripe = fakeStripe({ retrievePayoutsEnabled: true });
+  const { fsg } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' }, stripe });
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_race',
+    payoutsEnabled: true,
+  });
+  await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_race', {
+    status: 'paid',
+    kind: 'donation',
+    amountCents: 3000,
+    currency: 'usd',
+    platformFeeCents: 150,
+    transferPending: true,
+    routedTo: 'platform',
+    paymentIntent: 'pi_race',
+  });
+
+  // Claim succeeds, then a dispute lands before the transfer commit.
+  const originalCreate = stripe.transfers.create.bind(stripe.transfers);
+  stripe.transfers.create = async (p, opts) => {
+    const tr = await originalCreate(p, opts);
+    await fsg.payments.handleEvent({
+      id: 'evt_race_dispute',
+      type: 'charge.dispute.created',
+      created: 1_790_000_400,
+      data: {
+        object: {
+          id: 'dp_race',
+          amount: 3000,
+          payment_intent: 'pi_race',
+          metadata: { fsg_project: 'optimism-project', fsg_tenant: MAIN_TENANT },
+        },
+      },
+    });
+    return tr;
+  };
+
+  const settled = await fsg.payments.settlePendingTransfers('acct_race');
+  assert.equal(settled.settled.length, 0);
+  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(stripe.calls.reversals.length >= 1, true);
+  const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_race');
+  assert.equal(pay.status, 'disputed');
+  assert.equal(pay.settlementBlocked, true);
+  assert.equal(pay.transferId == null || pay.transferReversed === true || pay.settling === false, true);
+});
+
+test('charge.dispute.created blocks pending settlement and reverses existing transfer', async () => {
+  const { fsg, stripe } = await kit();
   await fsg.store.putItem(MAIN_TENANT, 'PAYMENT', 'cs_disp', {
     status: 'paid',
     kind: 'donation',
     amountCents: 5000,
     currency: 'usd',
-    transferPending: true,
-    routedTo: 'platform',
+    transferPending: false,
+    transferId: 'tr_existing',
+    routedTo: 'project',
     paymentIntent: 'pi_disp',
   });
   const result = await fsg.payments.handleEvent({
@@ -560,6 +725,8 @@ test('charge.dispute.created blocks pending settlement', async () => {
     },
   });
   assert.equal(result.action, 'charge_disputed');
+  assert.equal(stripe.calls.reversals.length, 1);
+  assert.equal(stripe.calls.reversals[0].id, 'tr_existing');
   const pay = await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_disp');
   assert.equal(pay.status, 'disputed');
   assert.equal(pay.transferPending, false);

@@ -303,9 +303,14 @@ async function ensureRuntimePermissions(iam, secretArn) {
     Version: '2012-10-17',
     Statement: [
       {
-        Sid: 'SecretsRead',
+        Sid: 'SecretsReadWrite',
         Effect: 'Allow',
-        Action: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        Action: [
+          'secretsmanager:GetSecretValue',
+          'secretsmanager:DescribeSecret',
+          // Settle Lambda may persist a deferred Connect webhook signing secret.
+          'secretsmanager:PutSecretValue',
+        ],
         Resource: [
           secretArn,
           `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${SECRET_NAME}-*`,
@@ -422,6 +427,10 @@ function buildPackage() {
     join(PACKAGE_DIR, 'secrets-bootstrap.mjs'),
     `import { loadRuntimeSecrets } from './lib/load-runtime-secrets.js';\nawait loadRuntimeSecrets();\n`,
   );
+  cpSync(
+    join(ROOT, 'lib', 'runtime-secret-write.js'),
+    join(PACKAGE_DIR, 'lib', 'runtime-secret-write.js'),
+  );
   writeFileSync(
     join(PACKAGE_DIR, 'settle-handler.mjs'),
     `import { loadRuntimeSecrets } from './lib/load-runtime-secrets.js';
@@ -430,7 +439,9 @@ import { createFsg } from './lib/fsg/index.js';
 export async function handler(event = {}) {
   await loadRuntimeSecrets({ force: true });
   const fsg = await createFsg();
-  const result = await fsg.payments.settlePendingTransfers();
+  // Sync Express readiness from Stripe, create deferred Connect webhook if possible,
+  // then settle — does not require a redeploy or a prior account.updated delivery.
+  const result = await fsg.payments.runPeriodicSettlement();
   return {
     statusCode: 200,
     body: JSON.stringify({

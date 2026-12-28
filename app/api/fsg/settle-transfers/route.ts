@@ -8,7 +8,7 @@ export async function POST(req: Request) {
   try {
     await requireAdmin(req);
     const fsg = await optimismFsg();
-    const result = await fsg.payments.settlePendingTransfers();
+    const result = await fsg.payments.runPeriodicSettlement();
     return Response.json({ ok: true, ...result });
   } catch (e) {
     return fsgFailure(e);

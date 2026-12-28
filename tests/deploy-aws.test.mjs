@@ -44,8 +44,43 @@ test('runtime secrets loader and instrumentation exist for Next Lambda', () => {
   const loader = readFileSync(join(ROOT, 'lib/load-runtime-secrets.js'), 'utf8');
   assert.match(loader, /ensureRuntimeSecrets|loadRuntimeSecrets/);
   assert.match(loader, /STRIPE_WEBHOOK_SECRET/);
+  assert.match(loader, /STRIPE_CONNECT_WEBHOOK_SECRET/);
+  assert.match(loader, /webhookSecretsFingerprint|missingWebhookSecrets|WEBHOOK_SECRET_KEYS/);
+  const runtime = readFileSync(join(ROOT, 'lib/fsg-runtime.ts'), 'utf8');
+  assert.match(runtime, /__FSG_WEBHOOK_SIG/);
+  assert.match(runtime, /STRIPE_CONNECT_WEBHOOK_SECRET/);
   const instru = readFileSync(join(ROOT, 'instrumentation.ts'), 'utf8');
   assert.match(instru, /loadRuntimeSecrets/);
+  const settle = readFileSync(join(ROOT, 'scripts/deploy-aws.mjs'), 'utf8');
+  assert.match(settle, /runPeriodicSettlement/);
+  assert.match(settle, /PutSecretValue/);
+});
+
+test('loadRuntimeSecrets reloads when Connect webhook secret is missing', async () => {
+  const { loadRuntimeSecrets, ensureRuntimeSecrets, webhookSecretsFingerprint } = await import(
+    '../lib/load-runtime-secrets.js'
+  );
+  const prev = {
+    FSG_SECRETS_ARN: process.env.FSG_SECRETS_ARN,
+    STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
+    STRIPE_CONNECT_WEBHOOK_SECRET: process.env.STRIPE_CONNECT_WEBHOOK_SECRET,
+  };
+  try {
+    delete process.env.FSG_SECRETS_ARN;
+    delete process.env.FSG_SECRETS_MANAGER_ARN;
+    delete process.env.FSG_SECRETS_NAME;
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_platform';
+    delete process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+    const first = await loadRuntimeSecrets({ force: true });
+    assert.equal(first.reason, 'no_secrets_arn');
+    assert.match(webhookSecretsFingerprint(), /whsec_platform\|/);
+    await ensureRuntimeSecrets();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
 
 test('slyk reward asset defaults to optimism', async () => {

@@ -54,8 +54,14 @@ function envRecord(extra: Record<string, string | undefined> = {}): Record<strin
 
 let cached: Promise<any> | null = null;
 
+function webhookSecretsSig() {
+  return `${process.env.STRIPE_WEBHOOK_SECRET || ''}|${process.env.STRIPE_CONNECT_WEBHOOK_SECRET || ''}`;
+}
+
 export function setFsgForTests(fsg: unknown) {
   cached = fsg ? Promise.resolve(fsg) : null;
+  if (fsg) process.env.__FSG_WEBHOOK_SIG = webhookSecretsSig();
+  else delete process.env.__FSG_WEBHOOK_SIG;
 }
 
 async function ensureSecretsLoaded() {
@@ -80,14 +86,20 @@ export async function optimismFsg(opts: { memory?: boolean; env?: Record<string,
     });
   }
   await ensureSecretsLoaded();
-  // If webhook secret arrived after a prior cold-start without it, rebuild the FSG client.
-  if (cached && process.env.STRIPE_WEBHOOK_SECRET && !process.env.__FSG_WEBHOOK_BOUND) {
+  // Rebuild when platform or Connect webhook secrets appear or change after cold start.
+  const webhookSig = webhookSecretsSig();
+  if (
+    cached
+    && process.env.NODE_ENV !== 'test'
+    && webhookSig
+    && process.env.__FSG_WEBHOOK_SIG !== webhookSig
+  ) {
     cached = null;
   }
   if (!cached) {
     cached = createFsg({ env: envRecord(opts.env) })
       .then((fsg) => {
-        if (process.env.STRIPE_WEBHOOK_SECRET) process.env.__FSG_WEBHOOK_BOUND = '1';
+        process.env.__FSG_WEBHOOK_SIG = webhookSig;
         return fsg;
       })
       .catch((err) => {
