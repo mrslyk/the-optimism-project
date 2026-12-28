@@ -1,5 +1,5 @@
 {
-  "name": "site-creator-vinext-starter",
+  "name": "the-optimism-project",
   "version": "0.1.0",
   "private": true,
   "engines": {
@@ -10,15 +10,29 @@
     "build": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext build",
     "build:netlify": "next build --webpack",
     "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext start",
-    "test": "npm run build && node --test tests/rendered-html.test.mjs",
+    "test": "node --test tests/fsg-payments.test.mjs && npm run build && node --test tests/rendered-html.test.mjs",
+    "test:fsg": "node --test tests/fsg-payments.test.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "drizzle-kit generate"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@aws-sdk/client-iam": "^3.1197.0",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/client-secrets-manager": "^3.1197.0",
+    "@aws-sdk/client-sesv2": "^3.1197.0",
+    "@aws-sdk/lib-dynamodb": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
     "drizzle-orm": "0.45.2",
     "next": "16.2.6",
     "react": "19.2.6",
-    "react-dom": "19.2.6"
+    "react-dom": "19.2.6",
+    "stripe": "^16.0.0"
+  },
+  "fsgKit": {
+    "commit": "727360f071ac0badabdf487f38622804cf8167a1",
+    "source": "mrslyk/fsg-kit#cursor/slykpay-project-accounts-2ab1",
+    "slykTenant": "optimism.slyk.io"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.37.1",

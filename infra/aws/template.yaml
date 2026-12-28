@@ -1,0 +1,288 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  The Optimism Project — complete AWS HTTPS hosting (private S3 + CloudFront + Lambda + HTTP API)
+  and FSG marketplace runtime. Account 543135316866, us-west-2. Credentials in Secrets Manager;
+  Lambda uses role fsg-optimism-runtime (no long-lived access keys). Do not apply from agents
+  without Tim’s go-ahead; this template is for authorized create-or-reuse only.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: production
+    AllowedValues: [staging, production]
+  ExistingRuntimeRoleArn:
+    Type: String
+    Default: 'arn:aws:iam::543135316866:role/fsg-optimism-runtime'
+    Description: Existing DFXdataCorp runtime role — reuse; do not invent a second role.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain (DNS cutover is operator-owned; leave empty here).
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: Required only when DomainName is set.
+
+Conditions:
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref AcmCertificateArn, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 512
+    Architectures: [arm64]
+
+Resources:
+  RuntimeSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: fsg/optimism/runtime
+      Description: Optimism FSG runtime secrets (Stripe live, mailer, admin, Slyk managers)
+      SecretString: !Sub |
+        {
+          "STRIPE_SECRET_KEY": "",
+          "STRIPE_WEBHOOK_SECRET": "",
+          "FSG_ADMIN_TOKEN": "",
+          "FSG_MAILER_URL": "",
+          "FSG_MAILER_TOKEN": "",
+          "FSG_MAILER_FROM_EMAIL": "",
+          "FSG_MAILER_FROM_NAME": "The Optimism Project",
+          "SLYK_API_KEY": "",
+          "FSG_SAAS_MANAGER_URL": "",
+          "FSG_SETTING_MANAGER_URL": "",
+          "FSG_SLYK_OWNER_PASSWORD": "",
+          "FSG_PLATFORM_FEE_BPS": "",
+          "FSG_STRIPE_PROJECT_ACCOUNT": ""
+        }
+      Tags:
+        - { Key: fsg:project, Value: optimism }
+        - { Key: fsg:managed-by, Value: fsg-optimism-template }
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: dfx-543135316866-optimism-store
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - { Key: fsg:project, Value: optimism }
+        - { Key: Stage, Value: !Ref Stage }
+
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: dfx-543135316866-optimism-site
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - { Key: fsg:project, Value: optimism }
+        - { Key: Stage, Value: !Ref Stage }
+
+  Registry:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: dfx-543135316866-optimism-registry
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      DeletionProtectionEnabled: true
+      Tags:
+        - { Key: fsg:project, Value: optimism }
+        - { Key: Stage, Value: !Ref Stage }
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'optimism-site-oac-${Stage}'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt SiteBucket.Arn, !Sub '${SiteBucket.Arn}/*']
+            Condition:
+              Bool: { aws:SecureTransport: 'false' }
+
+  OptimismApi:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: optimism-fsg-api
+      Role: !Ref ExistingRuntimeRoleArn
+      CodeUri: ../../
+      Handler: infra/lambda/handler.handler
+      Environment:
+        Variables:
+          FSG_PROJECT: optimism
+          FSG_LAUNCHER: optimism
+          FSG_HOSTING: aws-production
+          FSG_STORE: aws
+          FSG_AWS_USE_INSTANCE_ROLE: '1'
+          FSG_AWS_REGION: us-west-2
+          FSG_S3_BUCKET: !Ref DataBucket
+          FSG_DDB_TABLE: !Ref Registry
+          FSG_SITE_BUCKET: !Ref SiteBucket
+          FSG_SECRETS_ARN: !Ref RuntimeSecret
+          FSG_STRIPE_PLATFORM_ACCOUNT: acct_1FUya9IaVtodKh2s
+          FSG_STRIPE_PROVIDER: slykpay
+          FSG_SLYK_DOMAIN_SLUG: optimism
+          FSG_SLYK_OWNER_EMAIL: tim@slyk.io
+          FSG_PROVISION_DRY_RUN: '1'
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+        Root:
+          Type: HttpApi
+          Properties:
+            Path: /
+            Method: ANY
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: The Optimism Project HTTPS (private S3 + API)
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        DefaultRootObject: index.html
+        Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: site-s3
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: fsg-api
+            DomainName: !Sub '${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+        DefaultCacheBehavior:
+          TargetOriginId: site-s3
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: fsg-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738f896c7f # AllViewerExceptHostHeader
+          - PathPattern: /fsg-*
+            TargetOriginId: fsg-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738f896c7f
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+
+Outputs:
+  ApiEndpoint:
+    Description: Optimism FSG HTTP API
+    Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  CloudFrontDomain:
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Value: !Ref Distribution
+  RuntimeRole:
+    Value: fsg-optimism-runtime
+  DataBucket:
+    Value: !Ref DataBucket
+  SiteBucket:
+    Value: !Ref SiteBucket
+  DynamoTable:
+    Value: !Ref Registry
+  SecretsArn:
+    Value: !Ref RuntimeSecret
+  SlykTenant:
+    Value: optimism.slyk.io
+  PlatformAccount:
+    Value: acct_1FUya9IaVtodKh2s
+  Note:
+    Value: 'Do not set long-lived FSG_AWS_ACCESS_KEY_ID on this runtime. DNS cutover and live provision are operator-owned.'

@@ -1,0 +1,132 @@
+/**
+ * Optimism bridge over vendored fsg-kit @727360f (marketplace SlykPay + AWS provision).
+ * Production target: AWS us-west-2 — private S3, CloudFront, Lambda, API Gateway.
+ * Credentials live in Secrets Manager; Lambda uses role credentials (no long-lived IAM user keys).
+ * Slyk tenant: optimism.slyk.io (slug `optimism`), owned by tim@slyk.io.
+ */
+import {
+  createFsg,
+  createMemoryStore,
+  MAIN_TENANT as KIT_MAIN,
+  FsgConfigError,
+} from './fsg/index.js';
+
+export const MAIN_TENANT: string = KIT_MAIN || 'main';
+export const OPTIMISM_PROJECT = 'optimism';
+export const OPTIMISM_SLYK_DOMAIN = 'optimism';
+export const OPTIMISM_RUNTIME_ROLE = 'fsg-optimism-runtime';
+export const OPTIMISM_S3_BUCKET = 'dfx-543135316866-optimism-store';
+export const OPTIMISM_DDB_TABLE = 'dfx-543135316866-optimism-registry';
+export const OPTIMISM_SITE_BUCKET = 'dfx-543135316866-optimism-site';
+
+export class HttpError extends Error {
+  status: number;
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function envRecord(extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  return {
+    FSG_PROJECT: OPTIMISM_PROJECT,
+    FSG_LAUNCHER: OPTIMISM_PROJECT,
+    FSG_HOSTING: process.env.FSG_HOSTING || 'aws',
+    FSG_SLYK_DOMAIN_SLUG: process.env.FSG_SLYK_DOMAIN_SLUG || OPTIMISM_SLYK_DOMAIN,
+    FSG_SLYK_OWNER_EMAIL: process.env.FSG_SLYK_OWNER_EMAIL || 'tim@slyk.io',
+    FSG_STRIPE_PLATFORM_ACCOUNT: process.env.FSG_STRIPE_PLATFORM_ACCOUNT || 'acct_1FUya9IaVtodKh2s',
+    FSG_STRIPE_PROVIDER: process.env.FSG_STRIPE_PROVIDER || 'slykpay',
+    FSG_AWS_REGION: process.env.FSG_AWS_REGION || 'us-west-2',
+    FSG_AWS_ACCOUNT_ID: process.env.FSG_AWS_ACCOUNT_ID || '543135316866',
+    FSG_S3_BUCKET: process.env.FSG_S3_BUCKET || OPTIMISM_S3_BUCKET,
+    FSG_DDB_TABLE: process.env.FSG_DDB_TABLE || OPTIMISM_DDB_TABLE,
+    FSG_SITE_BUCKET: process.env.FSG_SITE_BUCKET || OPTIMISM_SITE_BUCKET,
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([, v]) => typeof v === 'string'),
+    ),
+    ...extra,
+  };
+}
+
+let cached: Promise<any> | null = null;
+
+export function setFsgForTests(fsg: unknown) {
+  cached = fsg ? Promise.resolve(fsg) : null;
+}
+
+export async function optimismFsg(opts: { memory?: boolean; env?: Record<string, string | undefined> } = {}) {
+  if (opts.memory) {
+    return createFsg({
+      env: {
+        ...envRecord(opts.env),
+        FSG_STORE: 'memory',
+        FSG_HOSTING: 'test',
+        NODE_ENV: 'test',
+      },
+      store: createMemoryStore(),
+    });
+  }
+  if (!cached) {
+    cached = createFsg({ env: envRecord(opts.env) }).catch((err) => {
+      cached = null;
+      throw err;
+    });
+  }
+  return cached;
+}
+
+export function fsgFailure(e: unknown) {
+  if (e instanceof HttpError) {
+    return Response.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, { status: e.status });
+  }
+  const err = e as {
+    status?: number;
+    message?: string;
+    code?: string;
+    featureStatus?: string;
+    name?: string;
+    connectSetupUrl?: string;
+  };
+  if (err?.name === 'FsgConfigError' || err?.status === 503 || e instanceof FsgConfigError) {
+    return Response.json(
+      { error: err.message || 'Payment configuration unavailable', code: err.code || 'fsg_config' },
+      { status: 503 },
+    );
+  }
+  if (typeof err?.status === 'number' && err.status >= 400 && err.status < 600) {
+    return Response.json(
+      {
+        error: err.message || 'Request failed',
+        code: err.code,
+        status: err.featureStatus,
+        ...(err.connectSetupUrl ? { connectSetupUrl: err.connectSetupUrl } : {}),
+      },
+      { status: err.status },
+    );
+  }
+  console.error('Optimism FSG request failed', err?.message || e);
+  return Response.json({ error: 'Service temporarily unavailable.' }, { status: 503 });
+}
+
+export function readBearer(req: Request) {
+  const raw = req.headers.get('authorization') || '';
+  const m = raw.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : '';
+}
+
+export async function requireAdmin(req: Request) {
+  const fsg = await optimismFsg();
+  const token = fsg.config.adminToken;
+  if (!token || readBearer(req) !== token) throw new HttpError(401, 'Admin token required.');
+  return fsg;
+}
+
+export function siteOrigin(req?: Request) {
+  if (process.env.NEXT_PUBLIC_SITE_URL) return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, '');
+  if (process.env.URL) return String(process.env.URL).replace(/\/$/, '');
+  if (req) return new URL(req.url).origin;
+  return 'https://optimism.slyk.io';
+}

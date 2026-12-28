@@ -1,0 +1,557 @@
+/**
+ * Optimism FSG wiring tests — fakes only (no live AWS / Stripe / Slyk / email).
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  createFsg,
+  createMemoryStore,
+  FsgConfigError,
+  loadConfig,
+  FEATURES,
+  assertFeatureEnabled,
+  FeatureDisabledError,
+  SLYKPAY_PLATFORM_ACCOUNT,
+  PLATFORM_FEE_BPS_WHEN_UNSET,
+  PLATFORM_FEE_BPS_IN_PROVISION_PACKS,
+  resolveAwsResources,
+  MAIN_TENANT,
+  assertCashCurrency,
+} from '../lib/fsg/index.js';
+import { planOptimismHosting, OPTIMISM_HOSTING } from '../lib/fsg-hosting.js';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+function fakeStripe({ failTransfers = false } = {}) {
+  const calls = { sessions: [], accounts: [], transfers: [], reversals: [], links: [], webhooks: [] };
+  const existingWebhooks = [
+    { id: 'we_shared_ok', url: 'https://api.slyk.io/callbacks/stripe/payment/confirm', enabled_events: ['payment_intent.succeeded'] },
+    { id: 'we_shared_fail', url: 'https://api.slyk.io/callbacks/stripe/payment/fail', enabled_events: ['payment_intent.payment_failed'] },
+  ];
+  return {
+    calls,
+    checkout: {
+      sessions: {
+        create: async (p) => {
+          calls.sessions.push(p);
+          return { id: `cs_test_${calls.sessions.length}`, url: `https://checkout.test/${calls.sessions.length}` };
+        },
+      },
+    },
+    accounts: {
+      create: async (p) => {
+        calls.accounts.push(p);
+        return { id: `acct_${calls.accounts.length}`, payouts_enabled: false, details_submitted: false };
+      },
+      createLoginLink: async () => ({ url: 'https://connect.test/login' }),
+    },
+    accountLinks: {
+      create: async (p) => {
+        calls.links.push(p);
+        return { url: 'https://connect.test/onboard' };
+      },
+    },
+    transfers: {
+      create: async (p, opts) => {
+        calls.transfers.push({ p, opts });
+        if (failTransfers) throw new Error('insufficient platform balance');
+        return { id: `tr_${calls.transfers.length}` };
+      },
+      createReversal: async (id, p) => {
+        calls.reversals.push({ id, p });
+        return { id: 'trr_1' };
+      },
+    },
+    webhookEndpoints: {
+      list: async () => {
+        calls.webhooks.push({ action: 'list' });
+        return { data: existingWebhooks };
+      },
+      create: async (p) => {
+        calls.webhooks.push({ action: 'create', ...p });
+        throw new Error('tests must never create shared Slyk webhooks');
+      },
+    },
+    webhooks: { constructEvent: (body) => JSON.parse(body) },
+  };
+}
+
+function fakeMailer() {
+  const sent = [];
+  return {
+    sent,
+    fetchImpl: async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      sent.push({ url: String(url), method: init?.method || 'GET', body, headers: init?.headers || {} });
+      return { ok: true, status: 200, json: async () => ({ ok: true, messageId: `m${sent.length}` }) };
+    },
+  };
+}
+
+function fakeSlyk() {
+  const calls = [];
+  return {
+    calls,
+    async ensureDomain({ slug, name, dryRun } = {}) {
+      calls.push({ op: 'ensureDomain', slug, name, dryRun });
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          ownerEmail: 'tim@slyk.io',
+          planned: {
+            slug,
+            name: name || slug,
+            ownerEmail: 'tim@slyk.io',
+            sendInvite: false,
+            sendConfirmation: false,
+            sendNotification: false,
+            features: ['users', 'groups', 'tasks', 'rewards', 'admin'],
+          },
+        };
+      }
+      return {
+        ok: true,
+        dryRun: false,
+        domain: { id: `dom_${slug}`, slug, status: 'ready' },
+        ownerEmail: 'tim@slyk.io',
+        apiKey: 'slyk_test_key',
+        steps: ['create', 'initialize', 'suppress_notifications', 'setup', 'api_key'],
+      };
+    },
+    async ensureSharedWebhooks({ dryRun } = {}) {
+      calls.push({ op: 'ensureSharedWebhooks', dryRun });
+      return {
+        ok: true,
+        dryRun: Boolean(dryRun),
+        action: 'ensure_only',
+        created: [],
+        note: 'Shared Slyk webhooks are never deleted or recreated.',
+      };
+    },
+  };
+}
+
+/** Injected AWS SDK clients — never open real AWS from tests. */
+function fakeAwsClients({
+  existingBuckets = ['dfx-543135316866-optimism-store'],
+  existingTables = ['dfx-543135316866-optimism-registry'],
+  existingUsers = ['dfx-product-optimism'],
+  existingRoles = ['fsg-optimism-runtime'],
+} = {}) {
+  const buckets = new Set(existingBuckets);
+  const tables = new Set(existingTables);
+  const users = new Set(existingUsers);
+  const roles = new Set(existingRoles);
+  return {
+    s3Client: {
+      send: async (cmd) => {
+        const name = cmd.constructor?.name || 'Cmd';
+        if (name === 'HeadBucketCommand') {
+          if (!buckets.has(cmd.input.Bucket)) {
+            const err = new Error('NotFound');
+            err.name = 'NotFound';
+            err.$metadata = { httpStatusCode: 404 };
+            throw err;
+          }
+          return {};
+        }
+        if (name === 'CreateBucketCommand') {
+          buckets.add(cmd.input.Bucket);
+          return {};
+        }
+        return {};
+      },
+    },
+    ddbClient: {
+      send: async (cmd) => {
+        const name = cmd.constructor?.name || 'Cmd';
+        if (name === 'DescribeTableCommand') {
+          if (!tables.has(cmd.input.TableName)) {
+            const err = new Error('not found');
+            err.name = 'ResourceNotFoundException';
+            throw err;
+          }
+          return {
+            Table: {
+              TableName: cmd.input.TableName,
+              TableStatus: 'ACTIVE',
+              TableArn: `arn:aws:dynamodb:us-west-2:543135316866:table/${cmd.input.TableName}`,
+            },
+          };
+        }
+        if (name === 'CreateTableCommand') {
+          tables.add(cmd.input.TableName);
+          return {};
+        }
+        if (name === 'DescribeTimeToLiveCommand') {
+          return { TimeToLiveDescription: { TimeToLiveStatus: 'ENABLED' } };
+        }
+        return {};
+      },
+    },
+    iamClient: {
+      send: async (cmd) => {
+        const name = cmd.constructor?.name || 'Cmd';
+        if (name === 'GetUserCommand') {
+          if (!users.has(cmd.input.UserName)) {
+            const err = new Error('missing');
+            err.name = 'NoSuchEntityException';
+            throw err;
+          }
+          return { User: { UserName: cmd.input.UserName } };
+        }
+        if (name === 'CreateUserCommand') {
+          users.add(cmd.input.UserName);
+          return { User: { UserName: cmd.input.UserName } };
+        }
+        if (name === 'GetRoleCommand') {
+          if (!roles.has(cmd.input.RoleName)) {
+            const err = new Error('missing');
+            err.name = 'NoSuchEntityException';
+            throw err;
+          }
+          return {
+            Role: {
+              RoleName: cmd.input.RoleName,
+              Arn: `arn:aws:iam::543135316866:role/${cmd.input.RoleName}`,
+            },
+          };
+        }
+        if (name === 'CreateRoleCommand') {
+          roles.add(cmd.input.RoleName);
+          return {
+            Role: {
+              RoleName: cmd.input.RoleName,
+              Arn: `arn:aws:iam::543135316866:role/${cmd.input.RoleName}`,
+            },
+          };
+        }
+        return {};
+      },
+    },
+  };
+}
+
+const ENV = {
+  FSG_PROJECT: 'optimism',
+  FSG_LAUNCHER: 'optimism',
+  FSG_HOSTING: 'test',
+  FSG_STORE: 'memory',
+  FSG_SLYK_DOMAIN_SLUG: 'optimism',
+  FSG_SLYK_OWNER_EMAIL: 'tim@slyk.io',
+  FSG_STRIPE_PLATFORM_ACCOUNT: 'acct_1FUya9IaVtodKh2s',
+  FSG_STRIPE_PROVIDER: 'slykpay',
+  FSG_MAILER_URL: 'https://mailer.test',
+  FSG_MAILER_TOKEN: 'mailer-test-token',
+  FSG_MAILER_FROM_EMAIL: 'hello@optimism.test',
+  FSG_S3_BUCKET: 'dfx-543135316866-optimism-store',
+  FSG_DDB_TABLE: 'dfx-543135316866-optimism-registry',
+  FSG_AWS_REGION: 'us-west-2',
+  FSG_PROVISION_DRY_RUN: '0',
+  FSG_STRIPE_DRY_RUN: '0',
+};
+
+async function kit(opts = {}) {
+  const stripe = fakeStripe(opts);
+  const mailer = fakeMailer();
+  const slykClient = opts.slykClient || fakeSlyk();
+  const awsClients = opts.awsClients || fakeAwsClients();
+  const fsg = await createFsg({
+    env: { ...ENV, ...(opts.env || {}) },
+    store: createMemoryStore(),
+    stripe,
+    fetchImpl: mailer.fetchImpl,
+    slykClient,
+    awsClients,
+  });
+  return { fsg, stripe, mailer, slykClient, awsClients };
+}
+
+test('vendored kit pin is fsg-kit 727360f or documented', () => {
+  const version = readFileSync(join(ROOT, 'lib/fsg/VERSION'), 'utf8').trim();
+  assert.equal(version, '727360f071ac0badabdf487f38622804cf8167a1');
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.fsgKit.commit, version);
+  assert.equal(pkg.fsgKit.slykTenant, 'optimism.slyk.io');
+});
+
+test('Optimism defaults to SlykPay marketplace under FSG with unset fee = 0', () => {
+  const c = loadConfig({ FSG_PROJECT: 'optimism', FSG_SLYK_DOMAIN_SLUG: 'optimism' });
+  assert.equal(c.stripe.platformAccountId, SLYKPAY_PLATFORM_ACCOUNT);
+  assert.equal(c.stripe.chargeMode, 'marketplace');
+  assert.equal(c.stripe.platformFeeBps, PLATFORM_FEE_BPS_WHEN_UNSET);
+  assert.equal(PLATFORM_FEE_BPS_IN_PROVISION_PACKS, 500);
+  assert.equal(c.slyk.ownerEmail, 'tim@slyk.io');
+  assert.equal(c.slyk.domainSlug, 'optimism');
+  assert.equal(c.aws.region, 'us-west-2');
+});
+
+test('AWS catalog resolves Optimism store/registry/site names', () => {
+  const plan = resolveAwsResources({ project: 'optimism' });
+  assert.equal(plan.bucket, 'dfx-543135316866-optimism-store');
+  assert.equal(plan.table, 'dfx-543135316866-optimism-registry');
+  assert.equal(plan.region, 'us-west-2');
+  assert.equal(plan.known.runtimeRole, 'fsg-optimism-runtime');
+  assert.equal(plan.known.slykDomain, 'optimism');
+});
+
+test('HTTPS hosting plan covers private S3, CloudFront, Lambda, API Gateway, Secrets Manager', () => {
+  const plan = planOptimismHosting({ dryRun: true });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.slyk.domain, 'optimism');
+  assert.equal(plan.slyk.origin, 'https://optimism.slyk.io');
+  assert.equal(plan.slyk.sendInvite, false);
+  assert.equal(plan.aws.dataBucket, OPTIMISM_HOSTING.dataBucket);
+  assert.equal(plan.aws.siteBucket, OPTIMISM_HOSTING.siteBucket);
+  assert.equal(plan.aws.runtimeRole, 'fsg-optimism-runtime');
+  assert.equal(plan.https.cloudFront.viewerProtocolPolicy, 'redirect-to-https');
+  assert.ok(plan.https.cloudFront.origins.some((o) => o.type === 's3-oac'));
+  assert.ok(plan.https.cloudFront.origins.some((o) => o.type === 'http-api'));
+  assert.equal(plan.https.secretsManager.name, 'fsg/optimism/runtime');
+  assert.equal(plan.features.slykRaise, 'Requires approval');
+  assert.equal(plan.features.rewardCoinsRedeemable, false);
+  assert.equal(plan.features.netlifyDeployPreviews, false);
+  assert.equal(plan.features.longLivedAccessKeys, false);
+});
+
+test('production rejects test Stripe keys and memory store', async () => {
+  await assert.rejects(
+    createFsg({
+      env: {
+        FSG_PROJECT: 'optimism',
+        NODE_ENV: 'production',
+        FSG_HOSTING: 'aws-production',
+        STRIPE_SECRET_KEY: 'sk_test_x',
+        FSG_STORE: 'memory',
+      },
+      store: createMemoryStore(),
+      stripe: null,
+    }),
+    /live Stripe keys|Memory storage/,
+  );
+});
+
+test('production with instance role does not require long-lived access keys', () => {
+  const c = loadConfig({
+    FSG_PROJECT: 'optimism',
+    FSG_AWS_USE_INSTANCE_ROLE: '1',
+    FSG_S3_BUCKET: 'dfx-543135316866-optimism-store',
+    FSG_DDB_TABLE: 'dfx-543135316866-optimism-registry',
+    AWS_LAMBDA_FUNCTION_NAME: 'optimism-fsg-api',
+  });
+  assert.equal(c.aws.useInstanceRole, true);
+  assert.equal(c.aws.accessKeyId, '');
+});
+
+test('marketplace donation charges platform (no destination) and works without Express', async () => {
+  const { fsg, stripe } = await kit();
+  await fsg.payments.createCheckout({
+    tenant: MAIN_TENANT,
+    kind: 'donation',
+    amountCents: 2500,
+    name: 'Support Optimism',
+    successUrl: 'https://optimism.test/ok',
+    cancelUrl: 'https://optimism.test/no',
+    metadata: { app: 'optimism' },
+  });
+  const donation = stripe.calls.sessions[0];
+  assert.equal(donation.submit_type, 'donate');
+  assert.equal(donation.payment_intent_data.transfer_data, undefined);
+  assert.equal(donation.metadata.fsg_project, 'optimism');
+  assert.equal(donation.metadata.fsg_tenant, MAIN_TENANT);
+  assert.equal(donation.metadata.fsg_launcher, 'optimism');
+  assert.equal(donation.metadata.fsg_platform_account, SLYKPAY_PLATFORM_ACCOUNT);
+  assert.equal(donation.metadata.fsg_charge_mode, 'marketplace');
+  assert.equal((await fsg.store.getItem(MAIN_TENANT, 'PAYMENT', 'cs_test_1')).routedTo, 'platform');
+});
+
+test('paid marketplace purchase transfers remainder when Express is ready', async () => {
+  const { fsg, stripe } = await kit({ env: { ...ENV, FSG_PLATFORM_FEE_BPS: '500' } });
+  await fsg.store.putItem(MAIN_TENANT, 'PROJECT', 'profile', {
+    stripeAccountId: 'acct_optimism',
+    payoutsEnabled: true,
+  });
+  await fsg.payments.createCheckout({
+    tenant: MAIN_TENANT,
+    kind: 'purchase',
+    amountCents: 10000,
+    name: 'Optimism support',
+    successUrl: 'https://optimism.test/ok',
+    cancelUrl: 'https://optimism.test/no',
+  });
+  assert.equal(stripe.calls.sessions[0].metadata.fsg_platform_fee_cents, '500');
+  assert.equal(stripe.calls.sessions[0].metadata.fsg_transfer_cents, '9500');
+
+  const meta = {
+    fsg_project: 'optimism',
+    fsg_tenant: MAIN_TENANT,
+    fsg_kind: 'purchase',
+    fsg_launcher: 'optimism',
+    fsg_project_account: 'acct_optimism',
+    fsg_platform_fee_cents: '500',
+    fsg_transfer_cents: '9500',
+  };
+  const result = await fsg.payments.handleEvent({
+    id: 'evt_paid',
+    type: 'checkout.session.completed',
+    created: 1_790_000_000,
+    data: {
+      object: {
+        id: 'cs_test_1',
+        payment_status: 'paid',
+        amount_total: 10000,
+        currency: 'usd',
+        payment_intent: 'pi_1',
+        metadata: meta,
+      },
+    },
+  });
+  assert.equal(result.action, 'payment_recorded');
+  assert.equal(stripe.calls.transfers.length, 1);
+  assert.equal(stripe.calls.transfers[0].p.destination, 'acct_optimism');
+  assert.equal(stripe.calls.transfers[0].p.amount, 9500);
+});
+
+test('person Express account can be reused across tenants', async () => {
+  const { fsg } = await kit();
+  await fsg.payments.ensureAccount({
+    tenant: 'hub-a',
+    participantId: 'u1',
+    email: 'u1@example.com',
+    personKey: 'u1@example.com',
+    dryRun: false,
+  });
+  const again = await fsg.payments.ensureAccount({
+    tenant: 'hub-b',
+    participantId: 'u1',
+    personKey: 'u1@example.com',
+    dryRun: false,
+  });
+  assert.equal(again.reused, true);
+  assert.equal(again.stripeAccountId, 'acct_1');
+});
+
+test('Slyk provision dry-run plans optimism tenant owned by tim@slyk.io without invite emails', async () => {
+  const { fsg, slykClient } = await kit();
+  const plan = await fsg.provision.provisionProject({
+    dryRun: true,
+    businessName: 'The Optimism Project',
+    existingBuckets: ['dfx-543135316866-optimism-store'],
+    existingTables: ['dfx-543135316866-optimism-registry'],
+  });
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.ownerEmail, 'tim@slyk.io');
+  assert.equal(plan.project, 'optimism');
+  assert.equal(plan.aws.bucket, 'dfx-543135316866-optimism-store');
+  assert.equal(plan.aws.table, 'dfx-543135316866-optimism-registry');
+  assert.equal(plan.fees.whenUnsetBps, 0);
+  assert.equal(plan.fees.provisionPackBps, 500);
+  assert.equal(plan.features.slykRaise, 'Requires approval');
+  assert.equal(plan.features.rewardCoinsRedeemable, false);
+  assert.equal(plan.features.netlifyDeployPreviews, false);
+  assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.slug === 'optimism' && c.dryRun === true));
+  assert.equal(plan.slyk.planned?.sendInvite, false);
+});
+
+test('real create-or-reuse provision (fakes) binds Optimism Express and reuses AWS', async () => {
+  const { fsg, stripe, mailer, slykClient } = await kit();
+  const result = await fsg.provision.provisionProject({
+    dryRun: false,
+    businessName: 'The Optimism Project',
+    existingBuckets: ['dfx-543135316866-optimism-store'],
+    existingTables: ['dfx-543135316866-optimism-registry'],
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.dryRun, false);
+  assert.equal(result.aws.bucket, 'dfx-543135316866-optimism-store');
+  assert.equal(result.aws.table, 'dfx-543135316866-optimism-registry');
+  assert.equal(result.aws.roleName, 'fsg-optimism-runtime');
+  assert.equal(result.aws.steps.s3.reused, true);
+  assert.equal(result.aws.steps.dynamodb.reused, true);
+  assert.equal(result.stripe.stripeAccountId, 'acct_1');
+  assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.dryRun === false));
+  assert.ok(slykClient.calls.some((c) => c.op === 'ensureSharedWebhooks'));
+  assert.equal(stripe.calls.webhooks.some((w) => w.action === 'create'), false);
+  assert.equal(result.mailer.endpoints.notify, '/api/notify');
+  assert.equal(mailer.sent.length, 0, 'provision itself must not send emails');
+});
+
+test('contact goes through fsg-mailer /api/contact (Bearer notify path available)', async () => {
+  const { fsg, mailer } = await kit();
+  await fsg.email.contact({
+    email: 'reader@example.com',
+    name: 'Reader',
+    message: 'Funding enquiry',
+    formName: 'optimism-contact',
+  });
+  assert.ok(mailer.sent.some((s) => s.url.endsWith('/api/contact')));
+  await fsg.email.notify({
+    template: 'notice',
+    to: 'reader@example.com',
+    vars: { subject: 'Thanks', body: 'Hello', name: 'Reader' },
+  });
+  const notify = mailer.sent.find((s) => s.url.endsWith('/api/notify'));
+  assert.ok(notify);
+  assert.match(String(notify.headers.authorization || ''), /Bearer mailer-test-token/);
+});
+
+test('pool stays on platform; reward coins cannot withdraw', async () => {
+  const { fsg, stripe } = await kit();
+  await fsg.payments.createCheckout({
+    tenant: MAIN_TENANT,
+    kind: 'pool',
+    amountCents: 5000,
+    name: 'Fund curriculum rewards',
+    successUrl: 'a',
+    cancelUrl: 'b',
+  });
+  assert.equal(stripe.calls.sessions[0].payment_intent_data.transfer_data, undefined);
+  assert.throws(() => assertCashCurrency('coin'), (e) => e.code === 'coins_not_redeemable');
+});
+
+test('SlykRaise and revenue share require approval', () => {
+  assert.equal(FEATURES.slykRaise.enabled, false);
+  assert.equal(FEATURES.slykRaise.status, 'Requires approval');
+  assert.equal(FEATURES.revenueShare.status, 'Requires approval');
+  assert.throws(() => assertFeatureEnabled('slykRaise'), FeatureDisabledError);
+});
+
+test('production live configuration missing fails closed', async () => {
+  await assert.rejects(
+    createFsg({
+      env: {
+        FSG_PROJECT: 'optimism',
+        NODE_ENV: 'production',
+        FSG_HOSTING: 'aws-production',
+        FSG_STORE: 'aws',
+        FSG_AWS_USE_INSTANCE_ROLE: '1',
+        STRIPE_SECRET_KEY: 'sk_live_x',
+      },
+      stripe: null,
+    }),
+    FsgConfigError,
+  );
+});
+
+test('Netlify Deploy Previews are ignored in netlify.toml', () => {
+  const toml = readFileSync(join(ROOT, 'netlify.toml'), 'utf8');
+  assert.match(toml, /\[context\.deploy-preview\]/);
+  assert.match(toml, /ignore\s*=\s*"exit 0"/);
+});
+
+test('AWS template declares CloudFront, Secrets Manager, and no access-key parameters', () => {
+  const yaml = readFileSync(join(ROOT, 'infra/aws/template.yaml'), 'utf8');
+  assert.match(yaml, /AWS::CloudFront::Distribution/);
+  assert.match(yaml, /AWS::SecretsManager::Secret/);
+  assert.match(yaml, /AWS::Serverless::Function/);
+  assert.match(yaml, /fsg-optimism-runtime/);
+  assert.match(yaml, /dfx-543135316866-optimism-site/);
+  assert.match(yaml, /FSG_AWS_USE_INSTANCE_ROLE/);
+  assert.doesNotMatch(yaml, /FsgAwsAccessKeyId|FSG_AWS_ACCESS_KEY_ID:\s*!Ref/);
+});
