@@ -1,7 +1,8 @@
 /**
- * Optimism bridge over vendored fsg-kit @727360f (marketplace SlykPay + AWS provision).
+ * Optimism bridge over vendored fsg-kit @de9e9ca (marketplace SlykPay + shared provision queue).
  * Production target: AWS us-west-2 — private S3, CloudFront, Lambda, API Gateway.
  * Credentials live in Secrets Manager; Lambda uses role credentials (no long-lived IAM user keys).
+ * Child launches enqueue to fsg-slyk-provision; the ops-host worker provisions.
  * Slyk tenant: optimism.slyk.io (slug `optimism`), owned by tim@slyk.io.
  * AWS project slug: optimism-project (store/registry/role).
  */
@@ -45,6 +46,15 @@ function envRecord(extra: Record<string, string | undefined> = {}): Record<strin
     FSG_S3_BUCKET: process.env.FSG_S3_BUCKET || OPTIMISM_S3_BUCKET,
     FSG_DDB_TABLE: process.env.FSG_DDB_TABLE || OPTIMISM_DDB_TABLE,
     FSG_SITE_BUCKET: process.env.FSG_SITE_BUCKET || OPTIMISM_SITE_BUCKET,
+    // Funded launcher coin (shared worker persists the same key on children).
+    FSG_SLYK_REWARD_ASSET_CODE:
+      process.env.FSG_SLYK_REWARD_ASSET_CODE
+      || process.env.SLYK_REWARD_ASSET_CODE
+      || process.env.OPTIMISM_REWARD_ASSET
+      || 'optimism',
+    // FSG_PROVISION_QUEUE_URL comes from Lambda env / secrets (explicit).
+    // On Lambda, createFsg enables the launch queue via onLambda even without the env var;
+    // the kit default URL still points at fsg-slyk-provision.
     ...Object.fromEntries(
       Object.entries(process.env).filter(([, v]) => typeof v === 'string'),
     ),

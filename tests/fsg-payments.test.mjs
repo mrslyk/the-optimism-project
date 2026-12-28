@@ -138,6 +138,10 @@ function fakeStripe({
       },
       create: async (p) => {
         calls.webhooks.push({ action: 'create', ...p });
+        // Shared Slyk platform webhooks must never be created from tests.
+        if (/api\.slyk\.io\/callbacks\/stripe/i.test(String(p.url || ''))) {
+          throw new Error('tests must never create shared Slyk webhooks');
+        }
         if (p.connect) {
           if (!connectApproved) {
             const err = new Error('Connect is not enabled on this account');
@@ -147,15 +151,22 @@ function fakeStripe({
           if (!allowConnectWebhook) {
             throw new Error('tests must opt into Connect webhook create');
           }
-          const created = {
-            id: `we_connect_${calls.webhooks.length}`,
-            url: p.url,
-            secret: `whsec_connect_${calls.webhooks.length}`,
-          };
-          existingWebhooks.push({ id: created.id, url: p.url, enabled_events: p.enabled_events || [] });
-          return created;
         }
-        throw new Error('tests must never create shared Slyk webhooks');
+        const created = {
+          id: p.connect ? `we_connect_${calls.webhooks.length}` : `we_proj_${calls.webhooks.length}`,
+          url: p.url,
+          secret: p.connect
+            ? `whsec_connect_${calls.webhooks.length}`
+            : `whsec_proj_${calls.webhooks.length}`,
+          connect: Boolean(p.connect),
+        };
+        existingWebhooks.push({
+          id: created.id,
+          url: p.url,
+          connect: Boolean(p.connect),
+          enabled_events: p.enabled_events || [],
+        });
+        return created;
       },
     },
     webhooks: { constructEvent: (body) => JSON.parse(body) },
@@ -178,16 +189,17 @@ function fakeSlyk() {
   const calls = [];
   return {
     calls,
-    async ensureDomain({ slug, name, dryRun } = {}) {
-      calls.push({ op: 'ensureDomain', slug, name, dryRun });
+    async ensureDomain({ project: proj, slug, name, dryRun } = {}) {
+      const tenant = slug || proj || 'optimism';
+      calls.push({ op: 'ensureDomain', slug: tenant, project: proj, name, dryRun });
       if (dryRun) {
         return {
           ok: true,
           dryRun: true,
           ownerEmail: 'tim@slyk.io',
           planned: {
-            slug,
-            name: name || slug,
+            slug: tenant === 'optimism-project' ? 'optimism' : tenant,
+            name: name || tenant,
             ownerEmail: 'tim@slyk.io',
             sendInvite: false,
             sendConfirmation: false,
@@ -199,9 +211,15 @@ function fakeSlyk() {
       return {
         ok: true,
         dryRun: false,
-        domain: { id: `dom_${slug}`, slug, status: 'ready' },
+        domain: {
+          id: `dom_${tenant}`,
+          slug: tenant === 'optimism-project' ? 'optimism' : tenant,
+          status: 'ready',
+        },
         ownerEmail: 'tim@slyk.io',
-        apiKey: 'slyk_test_key',
+        apiKeyPresent: true,
+        rewards: { assetCode: 'optimism', type: 'custom', redeemableForCash: false },
+        // Raw apiKey is not returned by the kit; credentials live in Secrets Manager.
         steps: ['create', 'initialize', 'suppress_notifications', 'setup', 'api_key'],
       };
     },
@@ -338,25 +356,60 @@ const ENV = {
   FSG_STRIPE_DRY_RUN: '0',
 };
 
+function fakeSecretsClient(seed = {}) {
+  const secrets = new Map(Object.entries(seed));
+  return {
+    secrets,
+    send: async (cmd) => {
+      const name = cmd.input?.SecretId || cmd.input?.Name;
+      const n = cmd.constructor?.name || '';
+      if (n.includes('GetSecretValue')) {
+        const row = secrets.get(name);
+        if (!row) {
+          const err = new Error('not found');
+          err.name = 'ResourceNotFoundException';
+          throw err;
+        }
+        return { SecretString: typeof row === 'string' ? row : JSON.stringify(row) };
+      }
+      if (n.includes('CreateSecret') || n.includes('PutSecretValue') || n.includes('UpdateSecret')) {
+        const prev = secrets.get(name) || {};
+        const incoming = JSON.parse(cmd.input.SecretString || '{}');
+        secrets.set(name, { ...(typeof prev === 'object' ? prev : {}), ...incoming });
+        return { ARN: `arn:aws:secretsmanager:us-west-2:543135316866:secret:${name}` };
+      }
+      if (n.includes('DescribeSecret')) {
+        return { ARN: `arn:aws:secretsmanager:us-west-2:543135316866:secret:${name}` };
+      }
+      return {};
+    },
+  };
+}
+
 async function kit(opts = {}) {
   const stripe = opts.stripe || fakeStripe(opts);
   const mailer = fakeMailer();
   const slykClient = opts.slykClient || fakeSlyk();
   const awsClients = opts.awsClients || fakeAwsClients();
+  const secretsClient = opts.secretsClient || fakeSecretsClient();
+  const store = opts.store || createMemoryStore();
   const fsg = await createFsg({
     env: { ...ENV, ...(opts.env || {}) },
-    store: createMemoryStore(),
+    store,
+    storeFactory: opts.storeFactory || (async () => store),
     stripe,
     fetchImpl: mailer.fetchImpl,
     slykClient,
     awsClients,
+    secretsClient,
+    loadSecrets: false,
   });
-  return { fsg, stripe, mailer, slykClient, awsClients };
+  return { fsg, stripe, mailer, slykClient, awsClients, secretsClient, store };
 }
 
-test('vendored kit pin is fsg-kit 727360f or documented', () => {
+test('vendored kit pin is fsg-kit de9e9ca', () => {
   const version = readFileSync(join(ROOT, 'lib/fsg/VERSION'), 'utf8').trim();
-  assert.equal(version, '727360f071ac0badabdf487f38622804cf8167a1');
+  assert.equal(version, 'de9e9ca');
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.fsgKit.commit, version);
   assert.equal(pkg.fsgKit.slykTenant, 'optimism.slyk.io');
@@ -379,13 +432,13 @@ test('AWS catalog resolves optimism-project store/registry/role (Slyk stays opti
   assert.equal(plan.bucket, 'dfx-543135316866-optimism-project-store');
   assert.equal(plan.table, 'dfx-543135316866-optimism-project-registry');
   assert.equal(plan.region, 'us-west-2');
-  assert.equal(plan.runtimeRole, 'fsg-optimism-project-runtime');
-  assert.equal(plan.known.runtimeRole, 'fsg-optimism-project-runtime');
-  assert.equal(plan.known.slykDomain, 'optimism');
+  assert.equal(plan.roleName, 'fsg-optimism-project-runtime');
+  assert.equal(plan.tenant, 'optimism');
+  assert.equal(plan.reused.fromCatalog, true);
   const alias = resolveAwsResources({ project: 'optimism' });
   assert.equal(alias.bucket, plan.bucket);
   assert.equal(alias.table, plan.table);
-  assert.equal(alias.runtimeRole, plan.runtimeRole);
+  assert.equal(alias.roleName, plan.roleName);
 });
 
 test('HTTPS hosting plan covers private S3, CloudFront, Lambda, API Gateway, Secrets Manager', () => {
@@ -436,8 +489,10 @@ test('production with instance role does not require long-lived access keys', ()
     FSG_DDB_TABLE: 'dfx-543135316866-optimism-project-registry',
     AWS_LAMBDA_FUNCTION_NAME: 'optimism-project-app',
   });
-  assert.equal(c.aws.useInstanceRole, true);
+  // Kit uses the default credential chain (Lambda role); access keys stay empty.
   assert.equal(c.aws.accessKeyId, '');
+  assert.equal(c.aws.secretAccessKey, '');
+  assert.equal(c.onLambda, true);
 });
 
 test('marketplace donation charges platform (no destination) and works without Express', async () => {
@@ -938,19 +993,26 @@ test('Slyk provision dry-run plans optimism tenant owned by tim@slyk.io without 
   assert.equal(plan.aws.table, 'dfx-543135316866-optimism-project-registry');
   assert.equal(plan.fees.whenUnsetBps, 300);
   assert.equal(plan.fees.provisionPackBps, 300);
-  assert.equal(plan.fees.slykPayPlatformFeeBps, 300);
+  assert.equal(plan.fees.configuredBps, 300);
   assert.equal(plan.fees.slykRaiseFeeBps, 500);
   assert.equal(plan.features.slykRaise, 'Requires approval');
   assert.equal(plan.features.rewardCoinsRedeemable, false);
-  assert.equal(plan.features.upsideTracking, true);
+  assert.equal(plan.features.revenueShare, 'Requires approval');
   assert.equal(plan.features.netlifyDeployPreviews, false);
-  assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.slug === 'optimism' && c.dryRun === true));
+  assert.ok(
+    slykClient.calls.some(
+      (c) =>
+        c.op === 'ensureDomain'
+        && c.dryRun === true
+        && (c.slug === 'optimism' || c.slug === 'optimism-project' || c.project === 'optimism-project'),
+    ),
+  );
   assert.equal(plan.slyk.planned?.sendInvite, false);
 });
 
 test('real create-or-reuse provision (fakes) binds Optimism Express and reuses AWS', async () => {
-  const { fsg, stripe, mailer, slykClient } = await kit();
-  // Live incentives create tasks via createSlykApiClient → global fetch (apikey header).
+  const { fsg, stripe, mailer, slykClient } = await kit({ allowConnectWebhook: true });
+  // Live incentives catalog uses the project store — no self-claimable Slyk task creates.
   const prevFetch = globalThis.fetch;
   let taskPosts = 0;
   globalThis.fetch = async (url, init = {}) => {
@@ -1012,12 +1074,22 @@ test('real create-or-reuse provision (fakes) binds Optimism Express and reuses A
     assert.equal(result.stripe.stripeAccountId, 'acct_1');
     assert.ok(slykClient.calls.some((c) => c.op === 'ensureDomain' && c.dryRun === false));
     assert.ok(slykClient.calls.some((c) => c.op === 'ensureSharedWebhooks'));
-    assert.equal(stripe.calls.webhooks.some((w) => w.action === 'create'), false);
+    assert.equal(
+      stripe.calls.webhooks.some(
+        (w) => w.action === 'create' && /api\.slyk\.io\/callbacks\/stripe/i.test(String(w.url || '')),
+      ),
+      false,
+      'must never create shared Slyk webhooks',
+    );
+    assert.ok(
+      stripe.calls.webhooks.some((w) => w.action === 'create' && /fsg-stripe-webhook/.test(String(w.url || ''))),
+      'project webhook endpoints are created for the hosted URL',
+    );
     assert.equal(result.mailer.endpoints.notify, '/api/notify');
     assert.equal(mailer.sent.length, 0, 'provision itself must not send emails');
     assert.ok(result.incentives?.ok);
-    assert.equal(result.incentives?.slykTasks?.skipped, false);
-    assert.ok(taskPosts > 0, 'launcher tasks created with domain apikey');
+    assert.equal(result.incentives?.catalog, true);
+    assert.equal(taskPosts, 0, 'must not create self-claimable automatic Slyk tasks');
     assert.equal(result.slyk?.apiKey, undefined, 'provision must not return raw apiKey');
     assert.equal(result.slyk?.ownerPassword, undefined);
     assert.equal(result.slyk?.apiKeyPresent, true);

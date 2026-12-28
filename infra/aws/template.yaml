@@ -155,6 +155,8 @@ Resources:
           FSG_SLYK_OWNER_EMAIL: tim@slyk.io
           # Live deployment provisions child projects for real (launch-child ignores client dryRun).
           FSG_PROVISION_DRY_RUN: '0'
+          FSG_PROVISION_QUEUE_URL: !Sub 'https://sqs.us-west-2.amazonaws.com/${AWS::AccountId}/fsg-slyk-provision'
+          FSG_SLYK_REWARD_ASSET_CODE: optimism
           NEXT_PUBLIC_FSG_CHECKOUT: '1'
           FSG_CLOUDFRONT_DOMAIN: !Ref CloudFrontDomainOverride
           OPTIMISM_REWARD_ASSET: optimism

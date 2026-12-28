@@ -20,11 +20,15 @@
     "db:generate": "drizzle-kit generate"
   },
   "dependencies": {
+    "@aws-sdk/client-apigatewayv2": "^3.1197.0",
+    "@aws-sdk/client-cloudfront": "^3.1197.0",
     "@aws-sdk/client-dynamodb": "^3.1197.0",
     "@aws-sdk/client-iam": "^3.1197.0",
+    "@aws-sdk/client-lambda": "^3.1197.0",
     "@aws-sdk/client-s3": "^3.1197.0",
     "@aws-sdk/client-secrets-manager": "^3.1197.0",
     "@aws-sdk/client-sesv2": "^3.1197.0",
+    "@aws-sdk/client-sqs": "^3.1197.0",
     "@aws-sdk/lib-dynamodb": "^3.1197.0",
     "@aws-sdk/s3-request-presigner": "^3.1197.0",
     "drizzle-orm": "0.45.2",
@@ -34,8 +38,8 @@
     "stripe": "^16.0.0"
   },
   "fsgKit": {
-    "commit": "727360f071ac0badabdf487f38622804cf8167a1",
-    "source": "mrslyk/fsg-kit#cursor/slykpay-project-accounts-2ab1",
+    "commit": "de9e9ca",
+    "source": "mrslyk/fsg-kit#main",
     "slykTenant": "optimism.slyk.io"
   },
   "devDependencies": {

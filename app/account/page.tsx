@@ -108,32 +108,6 @@ export default function AccountPage() {
     void loadTasks(next).catch((err) => setError(err instanceof Error ? err.message : "Could not load tasks"));
   }
 
-  async function completeTask(taskId: string) {
-    setBusy(true);
-    setFlash(null);
-    try {
-      const payload: { taskId: string; project?: string } = { taskId };
-      if (activeProject && activeProject !== "optimism") payload.project = activeProject;
-      const res = await api<{
-        reward?: { amount: number; alreadyClaimed?: boolean; paidVia?: string };
-        project?: string;
-      }>("/api/slyk/tasks", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      setFlash(
-        res.reward?.alreadyClaimed
-          ? "Task already counted toward your rewards."
-          : `Task paid once via Slyk${res.project && res.project !== "optimism" ? ` (${res.project})` : ""}. Upside recorded.`,
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Task failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function submitContribution(e: React.FormEvent) {
     e.preventDefault();
     if (!contributeMsg.trim()) return;
@@ -168,6 +142,7 @@ export default function AccountPage() {
       const res = await api<{
         ok: boolean;
         dryRun?: boolean;
+        pending?: boolean;
         reward?: { amount: number; alreadyClaimed?: boolean };
         incentivesNote?: string;
         project?: string;
@@ -178,9 +153,11 @@ export default function AccountPage() {
       const launched = childSlug.trim().toLowerCase();
       setChildSlug("");
       setFlash(
-        res.reward?.alreadyClaimed
-          ? "Sub-project launch already rewarded."
-          : `Sub-project ${res.dryRun ? "planned (dry-run)" : "provisioned"}. ${res.incentivesNote || ""} Reward: ${res.reward?.amount ?? ""}.`,
+        res.dryRun
+          ? `Sub-project planned (dry-run). ${res.incentivesNote || ""}`
+          : res.pending
+            ? `Sub-project ${launched} queued for provision. Launch reward settles after the worker completes.`
+            : `Sub-project ${launched} launch recorded. ${res.incentivesNote || ""}`,
       );
       await load();
       if (!res.dryRun) selectProject(launched);
@@ -351,23 +328,24 @@ export default function AccountPage() {
                   Load child tasks
                 </button>
               </form>
+              <p style={{ marginBottom: "1rem" }}>
+                How to earn on <strong>{activeProject}</strong> — rewards are paid only after
+                server-verified contribute, invite, launch, or attract events (not by marking a task complete).
+              </p>
               {tasks.length === 0 ? (
                 <p>
-                  No tasks are listed for <strong>{activeProject}</strong> yet.
+                  No earn actions are listed for <strong>{activeProject}</strong> yet.
                   {activeProject === "optimism"
-                    ? " Default incentive tasks are provisioned with the project."
-                    : " Open a provisioned child slug above, or launch one below."}
+                    ? " Contribute, invite, or launch below."
+                    : " Open a child you launched (or are a member of), or launch one below."}
                 </p>
               ) : (
                 <ul>
                   {tasks.map((t) => (
                     <li key={t.id} style={{ marginBottom: "1rem" }}>
                       <strong>{t.title || t.name || t.id}</strong>
-                      {t.amount != null && <p>Pays {String(t.amount)} on completion (Slyk deposits once).</p>}
+                      {t.amount != null && <p>Pays {String(t.amount)} after a verified event.</p>}
                       {t.description && <p>{t.description}</p>}
-                      <button type="button" className="button button-dark" disabled={busy} onClick={() => void completeTask(t.id)}>
-                        Mark complete
-                      </button>
                     </li>
                   ))}
                 </ul>
@@ -396,7 +374,10 @@ export default function AccountPage() {
             <section id="launch">
               <p className="kicker">Launch</p>
               <h2>Launch a sub-project</h2>
-              <p>Each child automatically gets its own reward asset, tasks, referral rewards, and upside tracking.</p>
+              <p>
+                Each child gets its own funded reward coin, referral rewards, and upside tracking.
+                Live launches enqueue to the shared provision queue; your launch reward settles when the child is ready.
+              </p>
               <form onSubmit={launchChild} className="contribution-form" style={{ marginTop: "1rem", maxWidth: "420px" }}>
                 <label>
                   Child project slug

@@ -32,7 +32,15 @@ test('deploy script exists and aborts on secret read failures other than not-fou
   assert.match(src, /NEXT_PUBLIC_FSG_CHECKOUT/);
   assert.match(src, /optimism-project/);
   assert.match(src, /build:aws|FSG_AWS_BUILD|standalone/);
+  assert.match(src, /FSG_PROVISION_QUEUE_URL/);
+  assert.match(src, /fsg-slyk-provision/);
+  assert.match(src, /sqs:SendMessage/);
+  assert.match(src, /fsg-provision-jobs/);
+  assert.match(src, /FSG_SLYK_REWARD_ASSET_CODE/);
   assert.doesNotMatch(src, /console\.log\([^)]*SecretString/);
+  const template = readFileSync(join(ROOT, 'infra/aws/template.yaml'), 'utf8');
+  assert.match(template, /FSG_PROVISION_QUEUE_URL/);
+  assert.match(template, /FSG_SLYK_REWARD_ASSET_CODE/);
   const groups = readFileSync(join(ROOT, 'lib/groups-app.ts'), 'utf8');
   assert.doesNotMatch(groups, /import\(['\"]\.\/fsg-runtime\.ts['\"]\)/);
   assert.match(groups, /get-optimism-fsg\.mjs/);

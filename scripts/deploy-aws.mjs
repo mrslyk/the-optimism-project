@@ -196,10 +196,13 @@ async function ensureSecret(sm) {
       SLYK_API_KEY: '',
       SLYK_API_BASE: `https://${OPTIMISM_HOSTING.slykDomain}.slyk.io/api/v1`,
       SLYK_REWARD_ASSET_CODE: 'optimism',
+      FSG_SLYK_REWARD_ASSET_CODE: 'optimism',
       SLYK_INVITE_CODE: 'OPTIMISM',
       OPTIMISM_SESSION_SECRET: '',
+      // Manager URLs stay empty on Lambda — child provision uses the shared queue.
       FSG_SAAS_MANAGER_URL: '',
       FSG_SETTING_MANAGER_URL: '',
+      FSG_PROVISION_QUEUE_URL: `https://sqs.us-west-2.amazonaws.com/${ACCOUNT}/fsg-slyk-provision`,
       FSG_SLYK_OWNER_PASSWORD: '',
       FSG_PLATFORM_FEE_BPS: '300',
       FSG_STRIPE_PROJECT_ACCOUNT: '',
@@ -238,6 +241,14 @@ async function ensureSecret(sm) {
   }
   if (!merged.SLYK_REWARD_ASSET_CODE) {
     merged.SLYK_REWARD_ASSET_CODE = 'optimism';
+    changed = true;
+  }
+  if (!merged.FSG_SLYK_REWARD_ASSET_CODE) {
+    merged.FSG_SLYK_REWARD_ASSET_CODE = merged.SLYK_REWARD_ASSET_CODE || 'optimism';
+    changed = true;
+  }
+  if (!merged.FSG_PROVISION_QUEUE_URL) {
+    merged.FSG_PROVISION_QUEUE_URL = `https://sqs.us-west-2.amazonaws.com/${ACCOUNT}/fsg-slyk-provision`;
     changed = true;
   }
   if (!changed) {
@@ -363,6 +374,24 @@ async function ensureRuntimePermissions(iam, secretArn) {
           `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${TABLE}`,
           `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${TABLE}/index/*`,
         ],
+      },
+      // Least-privilege enqueue onto the shared fsg-slyk-provision queue + own job rows.
+      {
+        Sid: 'EnqueueChildLaunch',
+        Effect: 'Allow',
+        Action: ['sqs:SendMessage', 'sqs:GetQueueUrl'],
+        Resource: `arn:aws:sqs:us-west-2:${ACCOUNT}:fsg-slyk-provision`,
+      },
+      {
+        Sid: 'OwnLaunchJobs',
+        Effect: 'Allow',
+        Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
+        Resource: `arn:aws:dynamodb:us-west-2:${ACCOUNT}:table/fsg-provision-jobs`,
+        Condition: {
+          'ForAllValues:StringEquals': {
+            'dynamodb:LeadingKeys': ['T#optimism-project'],
+          },
+        },
       },
     ],
   };

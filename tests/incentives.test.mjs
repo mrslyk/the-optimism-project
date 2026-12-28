@@ -107,9 +107,19 @@ function fakeChildSlykApi() {
       const { assertSlykTaskCreateBody } = await import('../lib/slyk-client.js');
       const payload = assertSlykTaskCreateBody(body);
       assert.equal(Object.keys(payload).sort().join(','), 'amount,description,name,type');
-      const row = { id: `task_${tasks.length + 1}`, ...payload };
+      const row = { id: `task_${tasks.length + 1}`, enabled: true, ...payload };
       tasks.push(row);
       return row;
+    },
+    async disableTask(taskId) {
+      const hit = tasks.find((t) => t.id === taskId);
+      if (hit) hit.enabled = false;
+      return hit;
+    },
+    async patchTask(taskId, body) {
+      const hit = tasks.find((t) => t.id === taskId);
+      if (hit) Object.assign(hit, body);
+      return hit;
     },
     async completeTask(taskId, body) {
       return { id: taskId, completed: true, userId: body?.userId };
@@ -118,9 +128,11 @@ function fakeChildSlykApi() {
       return [...assets.values()];
     },
     async ensureAsset(asset) {
-      if (assets.has(asset.code)) return { asset: assets.get(asset.code), created: false };
-      const customs = [...assets.values()].filter((a) => a.type === 'custom');
-      if (customs.length === 1) return { asset: customs[0], created: false, reusedExisting: true };
+      // Mirror production ensureAsset: only the requested custom non-cash code.
+      const { isCustomNonCashAsset } = await import('../lib/slyk-client.js');
+      if (assets.has(asset.code) && isCustomNonCashAsset(assets.get(asset.code))) {
+        return { asset: assets.get(asset.code), created: false };
+      }
       const { assertSlykAssetCreateBody } = await import('../lib/slyk-client.js');
       const payload = assertSlykAssetCreateBody({
         code: asset.code,
@@ -583,7 +595,7 @@ test('child grant pays child asset and rolls upside to launcher', async () => {
   void child;
 });
 
-test('child ensure requires child Slyk API and creates reward asset plus tasks', async () => {
+test('child ensure requires ensureAsset and does not create self-claimable tasks', async () => {
   const store = createMemoryStore();
   await assert.rejects(
     () =>
@@ -594,10 +606,19 @@ test('child ensure requires child Slyk API and creates reward asset plus tasks',
         launcherUserId: 'launcher-1',
         dryRun: false,
       }),
-    /Child Slyk API credentials required/,
+    /ensureAsset|Child Slyk API/,
   );
 
   const api = fakeChildSlykApi();
+  // Pre-seed an old automatic catalog task that users could self-complete.
+  api.tasks.push({
+    id: 'old_auto',
+    name: 'Make a first contribution',
+    title: 'Make a first contribution',
+    amount: '25',
+    type: 'automatic',
+    enabled: true,
+  });
   const plan = await ensureProjectIncentives({
     store,
     project: 'hope-quest',
@@ -608,13 +629,73 @@ test('child ensure requires child Slyk API and creates reward asset plus tasks',
     slykApi: api,
   });
   assert.equal(plan.ok, true);
-  assert.equal(plan.slykTasks.skipped, false);
-  assert.ok(api.tasks.length >= 3);
-  assert.equal(plan.rewardAsset.code, 'hopequest');
+  assert.equal(plan.features.selfClaimableTasks, false);
+  assert.equal(api.tasks.filter((t) => t.id?.startsWith('task_')).length, 0, 'must not create new automatic tasks');
+  assert.equal(api.tasks.find((t) => t.id === 'old_auto')?.enabled, false);
+  assert.ok(plan.slykTasks.disabled.some((d) => d.id === 'old_auto'));
+  // Kit rewardAssetFor appends "coin" when deriving from tenant (no explicit funded code).
+  assert.equal(plan.rewardAsset.code, 'hopequestcoin');
   assert.equal(plan.slykAsset.ensured, true);
   assert.equal(plan.slykAsset.created, true);
-  assert.ok(api.assets.has('hopequest'));
-  assert.ok(api.settings.some((s) => s.defaultBonusAssetCode === 'hopequest'));
+  assert.ok(api.assets.has('hopequestcoin'));
+  assert.equal(
+    api.settings.some((s) => s.defaultBonusAssetCode),
+    false,
+    'must not PATCH defaultBonusAssetCode from the app',
+  );
+});
+
+test('child reward asset codes get coin suffix when short or reserved', async () => {
+  const { projectRewardAsset } = await import('../lib/incentives/economy.js');
+  assert.equal(projectRewardAsset('ab', { isLauncher: false }).code, 'abcoin');
+  assert.equal(projectRewardAsset('usd', { isLauncher: false }).code, 'usdcoin');
+  assert.equal(projectRewardAsset('hope-quest', { isLauncher: false }).code, 'hopequestcoin');
+  assert.equal(projectRewardAsset('optimism', { isLauncher: true }).code, 'optimism');
+});
+
+test('ensureAsset refuses cash bonus reuse and sole-custom reuse', async () => {
+  const { createSlykApiClient } = await import('../lib/slyk-client.js');
+  const assets = new Map([
+    ['usd', { code: 'usd', type: 'system' }],
+    ['other', { code: 'other', type: 'custom' }],
+  ]);
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || 'GET', body: init?.body });
+    const u = String(url);
+    if (u.includes('/assets/hopequestcoin') && (!init?.method || init.method === 'GET')) {
+      return { ok: false, status: 404, text: async () => '{}' };
+    }
+    if (u.includes('/assets') && (!init?.method || init.method === 'GET') && !/\/assets\/[^/?]+/.test(u)) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [...assets.values()] }) };
+    }
+    if (u.includes('/assets') && init?.method === 'POST') {
+      const body = JSON.parse(init.body);
+      assets.set(body.code, body);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: body }) };
+    }
+    if (u.includes('/settings')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: [{ code: 'defaultBonusAssetCode', value: 'usd' }] }),
+      };
+    }
+    throw new Error(`Unexpected ${u}`);
+  };
+  try {
+    process.env.SLYK_API_KEY = 'k';
+    const api = createSlykApiClient({ apiKey: 'k' });
+    const ensured = await api.ensureAsset({ code: 'hopequestcoin', symbol: 'HOPE' });
+    assert.equal(ensured.created, true);
+    assert.equal(ensured.asset.code, 'hopequestcoin');
+    assert.equal(ensured.asset.type, 'custom');
+    assert.ok(!calls.some((c) => c.url.includes('/settings')), 'must not consult defaultBonusAssetCode');
+  } finally {
+    globalThis.fetch = async (url) => {
+      throw new Error(`Unexpected network access in incentives tests: ${url}`);
+    };
+  }
 });
 
 test('slykList uses filter[field]=value and exact externalReference match', async () => {
@@ -973,71 +1054,63 @@ test('provision dry-run includes incentives plan and 300 bps fee hint', async ()
   const child = await fsg.provision.provisionChildProject({
     project: 'bright-lab',
     dryRun: true,
-    launcherUserId: 'u-launch',
+    requestedBy: 'u-launch',
   });
   assert.equal(child.ok, true);
-  assert.equal(child.envHints.FSG_PLATFORM_FEE_BPS, '300');
+  assert.equal(child.fees.whenUnsetBps, 300);
+  assert.equal(child.fees.provisionPackBps, 300);
   assert.ok(child.incentives?.planned || child.incentives?.ok);
 });
 
-test('live child provision passes child apikey into ensure (tasks not skipped)', async () => {
+test('live child provision uses kit incentives catalog (no self-claim tasks) and persists child_slyk', async () => {
   const store = createMemoryStore();
-  const createdTasks = [];
   const buckets = new Set(['dfx-543135316866-optimism-project-store']);
   const tables = new Set(['dfx-543135316866-optimism-project-registry']);
+  const secrets = new Map();
 
-  globalThis.fetch = async (url, init) => {
-    const u = String(url);
-    const headers = init?.headers || {};
-    assert.equal(headers.apikey, 'child_slyk_key');
-    assert.equal(headers.Authorization, undefined);
-    if (u.includes('/assets/') && (!init?.method || init.method === 'GET')) {
-      return { ok: false, status: 404, text: async () => JSON.stringify({ message: 'not found' }) };
-    }
-    if (u.includes('/assets') && init?.method === 'POST') {
-      const body = JSON.parse(init.body);
-      assert.equal(body.type, 'custom');
-      assert.equal(body.custom, undefined);
-      assert.ok(body.code && body.name && body.symbol != null);
-      return {
-        ok: true,
-        status: 200,
-        text: async () => JSON.stringify({ data: { ...body } }),
-      };
-    }
-    if (u.includes('/assets') && (!init?.method || init.method === 'GET') && !/\/assets\/[^/?]+/.test(u)) {
-      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
-    }
-    if (u.includes('/tasks') && (!init?.method || init.method === 'GET') && !u.includes('/complete')) {
-      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
-    }
-    if (u.includes('/tasks') && init?.method === 'POST' && !u.includes('/complete')) {
-      const body = JSON.parse(init.body);
-      assert.deepEqual(Object.keys(body).sort(), ['amount', 'description', 'name', 'type']);
-      assert.equal(body.type, 'automatic');
-      createdTasks.push(body);
-      return {
-        ok: true,
-        status: 200,
-        text: async () => JSON.stringify({ data: { id: `task_${createdTasks.length}`, ...body } }),
-      };
-    }
-    if (u.includes('/settings')) {
-      return { ok: true, status: 200, text: async () => JSON.stringify({ data: { ok: true } }) };
-    }
-    throw new Error(`Unexpected fetch ${u}`);
+  globalThis.fetch = async (url) => {
+    throw new Error(`Unexpected network access in incentives tests: ${url}`);
   };
 
   const fsg = await createFsg({
     env: {
       ...ENV,
       FSG_PROVISION_DRY_RUN: '0',
+      FSG_HOSTING: 'test',
       FSG_MAILER_URL: 'https://mailer.test',
       FSG_MAILER_TOKEN: 't',
       FSG_S3_BUCKET: 'dfx-543135316866-optimism-project-store',
       FSG_DDB_TABLE: 'dfx-543135316866-optimism-project-registry',
+      FSG_PUBLIC_URL: 'https://launcher.example',
     },
     store,
+    storeFactory: async () => store,
+    loadSecrets: false,
+    secretsClient: {
+      send: async (cmd) => {
+        const name = cmd.input?.SecretId || cmd.input?.Name;
+        const n = cmd.constructor?.name || '';
+        if (n.includes('GetSecretValue')) {
+          const row = secrets.get(name);
+          if (!row) {
+            const err = new Error('not found');
+            err.name = 'ResourceNotFoundException';
+            throw err;
+          }
+          return { SecretString: JSON.stringify(row) };
+        }
+        if (n.includes('CreateSecret') || n.includes('PutSecretValue') || n.includes('UpdateSecret')) {
+          const prev = secrets.get(name) || {};
+          const incoming = JSON.parse(cmd.input.SecretString || '{}');
+          secrets.set(name, { ...prev, ...incoming });
+          return { ARN: `arn:aws:secretsmanager:us-west-2:543135316866:secret:${name}` };
+        }
+        if (n.includes('DescribeSecret')) {
+          return { ARN: `arn:aws:secretsmanager:us-west-2:543135316866:secret:${name}` };
+        }
+        return {};
+      },
+    },
     stripe: {
       accounts: {
         create: async () => ({ id: 'acct_child', payouts_enabled: false, details_submitted: false }),
@@ -1051,19 +1124,42 @@ test('live child provision passes child apikey into ensure (tasks not skipped)',
             { id: 'we2', url: 'https://api.slyk.io/callbacks/stripe/payment/fail' },
           ],
         }),
+        create: async (p) => {
+          if (/api\.slyk\.io/i.test(String(p.url || ''))) {
+            throw new Error('tests must never create shared Slyk webhooks');
+          }
+          return {
+            id: `we_child_${Math.random().toString(16).slice(2, 8)}`,
+            url: p.url,
+            secret: 'whsec_child_test',
+            connect: Boolean(p.connect),
+          };
+        },
       },
       webhooks: { constructEvent: (b) => JSON.parse(b) },
     },
     slykClient: {
-      async ensureDomain({ dryRun, slug, forceMintApiKey }) {
-        assert.equal(forceMintApiKey, true);
+      async ensureDomain({ dryRun, slug }) {
         assert.equal(dryRun, false);
+        // Mimic kit: credentials land in Secrets Manager, not in the HTTP result.
+        secrets.set(`fsg/live-child/slyk`, {
+          apiKey: 'child_slyk_key',
+          domainId: `dom_${slug}`,
+          slug,
+          fsg_project: 'live-child',
+        });
+        secrets.set(`fsg/live-child/runtime`, {
+          SLYK_API_KEY: 'child_slyk_key',
+          FSG_SLYK_REWARD_ASSET_CODE: 'livechild',
+          fsg_project: 'live-child',
+        });
         return {
           ok: true,
           dryRun: false,
           domain: { id: `dom_${slug}`, slug, status: 'ready' },
-          apiKey: 'child_slyk_key',
+          apiKeyPresent: true,
           ownerEmail: 'tim@slyk.io',
+          rewards: { assetCode: 'livechild', type: 'custom', redeemableForCash: false },
         };
       },
       async ensureSharedWebhooks() {
@@ -1121,25 +1217,63 @@ test('live child provision passes child apikey into ensure (tasks not skipped)',
   const child = await fsg.provision.provisionChildProject({
     project: 'live-child',
     dryRun: false,
-    launcherUserId: 'u-launch',
+    requestedBy: 'u-launch',
     businessName: 'Live Child',
     existingBuckets: [...buckets],
     existingTables: [...tables],
+    callbackOrigins: ['https://launcher.example'],
   });
-  assert.equal(child.ok, true);
+  assert.equal(child.ok, true, JSON.stringify(child.failures || child));
   assert.equal(child.dryRun, false);
   assert.ok(child.incentives?.ok);
-  assert.equal(child.incentives.slykTasks.skipped, false);
-  assert.ok(createdTasks.length >= 3);
+  assert.equal(child.incentives.rewardAssetCode, 'livechild');
+  assert.ok(!child.incentives.slykTasks, 'kit catalog path — no automatic Slyk task create list');
   assert.equal(child.slyk?.apiKey, undefined, 'provision response must not leak child apiKey');
   assert.equal(child.slyk?.ownerPassword, undefined);
   const creds = await store.getItem(MAIN_TENANT, 'child_slyk', 'live-child');
+  assert.ok(creds, 'child_slyk must be persisted on launcher store');
   assert.equal(creds.apiKey, 'child_slyk_key');
-  assert.ok(creds.rewardAssetCode);
+  assert.equal(creds.rewardAssetCode, 'livechild');
+  const project = await store.getItem(MAIN_TENANT, 'child_project', 'live-child');
+  assert.equal(project.launcherUserId, 'u-launch');
+});
 
-  globalThis.fetch = async (url) => {
-    throw new Error(`Unexpected network access in incentives tests: ${url}`);
-  };
+test('launch queue enqueues child provision with complete callback', async () => {
+  const store = createMemoryStore();
+  const { createMemoryJobsStore, createLaunchQueue, loadConfig } = await import('../lib/fsg/index.js');
+  const jobs = createMemoryJobsStore();
+  const sent = [];
+  const config = loadConfig({
+    ...ENV,
+    FSG_PROVISION_DRY_RUN: '0',
+    FSG_PROVISION_QUEUE_URL: 'https://sqs.us-west-2.amazonaws.com/543135316866/fsg-slyk-provision',
+    FSG_PUBLIC_URL: 'https://launcher.example',
+  });
+  const launchQueue = createLaunchQueue({
+    config,
+    jobs,
+    sqsClient: {
+      send: async (cmd) => {
+        sent.push(JSON.parse(cmd.input.MessageBody));
+        return { MessageId: 'm1' };
+      },
+    },
+  });
+  const result = await launchQueue.requestChildProvision({
+    child: 'queued-child',
+    requestedBy: 'user-1',
+    completeUrl: 'https://launcher.example/api/fsg/child-complete',
+    completeToken: 'tok_test',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 202);
+  assert.equal(result.job.child, 'queued-child');
+  assert.equal(result.job.requestedBy, 'user-1');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].kind, 'child_launch');
+  assert.equal(sent[0].launcher, 'optimism-project');
+  assert.equal(sent[0].completeToken, 'tok_test');
+  void store;
 });
 
 test('contribute and launch reward kinds remain defined', () => {
