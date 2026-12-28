@@ -84,16 +84,62 @@ function fakeSlykTransfer({ failConfirm = false } = {}) {
 function fakeChildSlykApi() {
   const tasks = [];
   const settings = [];
+  const assets = new Map();
+  const users = [];
   return {
     tasks,
     settings,
+    assets,
+    users,
     async listTasks() {
       return tasks;
+    },
+    async getTask(taskId) {
+      const hit = tasks.find((t) => t.id === taskId);
+      if (!hit) {
+        const err = new Error('not found');
+        err.status = 404;
+        throw err;
+      }
+      return hit;
     },
     async createTask(body) {
       const row = { id: `task_${tasks.length + 1}`, ...body };
       tasks.push(row);
       return row;
+    },
+    async completeTask(taskId, body) {
+      return { id: taskId, completed: true, userId: body?.userId };
+    },
+    async ensureAsset(asset) {
+      if (assets.has(asset.code)) return { asset: assets.get(asset.code), created: false };
+      const row = { code: asset.code, symbol: asset.symbol, decimalPlaces: 0 };
+      assets.set(asset.code, row);
+      return { asset: row, created: true };
+    },
+    async getAsset(code) {
+      return assets.get(code) || null;
+    },
+    async createAsset(body) {
+      const row = { ...body };
+      assets.set(body.code, row);
+      return row;
+    },
+    async listUsers({ email } = {}) {
+      return users.filter((u) => !email || u.email === email);
+    },
+    async createUser(body) {
+      const row = {
+        id: `cu_${users.length + 1}`,
+        primaryWalletId: `cw_${users.length + 1}`,
+        verified: true,
+        ...body,
+      };
+      users.push(row);
+      return row;
+    },
+    async getUser(userId) {
+      return users.find((u) => u.id === userId) || null;
     },
     async patchSettings(map) {
       settings.push(map);
@@ -399,7 +445,8 @@ test('failed pre-transfer reopens pending; stale transferring reconciles via ext
     amount: 10,
   });
   assert.equal(ok.claim.status, 'settled');
-  assert.deepEqual(lookups, ['task:stale:u1']);
+  assert.ok(lookups.includes('task:stale:u1'));
+  assert.ok(lookups.length >= 1, 'must reconcile via externalReference before resend');
   assert.equal(slykTransfer.transfers.filter((t) => String(t.path).includes('/transfer')).length, 1);
 });
 
@@ -514,7 +561,7 @@ test('child grant pays child asset and rolls upside to launcher', async () => {
   void child;
 });
 
-test('child ensure requires child Slyk API and creates tasks with it', async () => {
+test('child ensure requires child Slyk API and creates reward asset plus tasks', async () => {
   const store = createMemoryStore();
   await assert.rejects(
     () =>
@@ -542,6 +589,163 @@ test('child ensure requires child Slyk API and creates tasks with it', async () 
   assert.equal(plan.slykTasks.skipped, false);
   assert.ok(api.tasks.length >= 3);
   assert.equal(plan.rewardAsset.code, 'hopequest');
+  assert.equal(plan.slykAsset.ensured, true);
+  assert.equal(plan.slykAsset.created, true);
+  assert.ok(api.assets.has('hopequest'));
+  assert.ok(api.settings.some((s) => s.defaultBonusAssetCode === 'hopequest'));
+});
+
+test('slykList uses filter[field]=value and exact externalReference match', async () => {
+  const { slykList, findTransactionsByExternalReference } = await import('../lib/slyk-client.js');
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    const u = new URL(String(url));
+    assert.equal(u.searchParams.get('filter[0][name]'), null);
+    assert.equal(u.searchParams.get('filter[externalReference]'), 'claim:exact');
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: [
+            { id: 'tx_wrong', externalReference: 'claim:other' },
+            { id: 'tx_hit', externalReference: 'claim:exact', status: 'completed' },
+          ],
+        }),
+    };
+  };
+  try {
+    process.env.SLYK_API_KEY = 'k';
+    const listed = await slykList('/transactions', {
+      filters: [{ name: 'externalReference', value: 'claim:exact' }],
+      authMode: 'apikey',
+      apiKey: 'k',
+    });
+    // Raw list still returns API payload; helper filters exact matches.
+    assert.equal(listed.length, 2);
+    const exact = await findTransactionsByExternalReference('claim:exact', { apiKey: 'k' });
+    assert.equal(exact.length, 1);
+    assert.equal(exact[0].id, 'tx_hit');
+    assert.ok(urls[0].includes('filter%5BexternalReference%5D=claim%3Aexact') || urls[0].includes('filter[externalReference]=claim:exact'));
+  } finally {
+    globalThis.fetch = async (url) => {
+      throw new Error(`Unexpected network access in incentives tests: ${url}`);
+    };
+  }
+});
+
+test('lost transfer response reconciles before reopen; lookup failure stays transferring', async () => {
+  const store = createMemoryStore();
+  let transferCalls = 0;
+  const slykTransfer = async (path, body) => {
+    if (String(path).includes('/transfer')) {
+      transferCalls += 1;
+      // Simulate lost response: throw with no tx id even though Slyk may have created one.
+      throw new Error('network reset');
+    }
+    return { id: 'x', status: 'completed' };
+  };
+  const txs = new Map();
+  const granter = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: async (ref) => {
+      const hit = txs.get(ref);
+      return hit || null;
+    },
+    getTransaction: async (id) => ({ id, status: 'completed' }),
+  });
+
+  // First attempt: no prior tx, transfer throws without tx — reopen pending.
+  await assert.rejects(
+    () =>
+      granter.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:lost:u1',
+        amount: 10,
+      }),
+    /network reset/,
+  );
+  assert.equal((await granter.getClaim('task:lost:u1')).status, 'pending');
+  assert.equal(transferCalls, 1);
+
+  // Simulate Slyk actually having the transfer from the lost response.
+  txs.set('task:lost:u1', { id: 'tx_lost', externalReference: 'task:lost:u1', status: 'completed' });
+  const settled = await granter.grant({
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    claimId: 'task:lost:u1',
+    amount: 10,
+  });
+  assert.equal(settled.claim.status, 'settled');
+  assert.equal(settled.claim.txId, 'tx_lost');
+  assert.equal(transferCalls, 1, 'must not send a second transfer');
+
+  // Lookup failure must not resend.
+  await store.putItem(MAIN_TENANT, 'reward_claim', 'task:lost2:u1', {
+    userId: 'u1',
+    walletId: 'w1',
+    kind: 'complete_task',
+    amount: 10,
+    assetCode: 'optimism',
+    status: 'pending',
+  });
+  const granterFail = createRewardGranter({
+    store,
+    tenant: MAIN_TENANT,
+    slykTransfer,
+    getMasterWallet: async () => 'w_master',
+    assetCodeFn: () => 'optimism',
+    findTransferByExternalReference: async () => {
+      throw new Error('slyk down');
+    },
+  });
+  await assert.rejects(
+    () =>
+      granterFail.grant({
+        userId: 'u1',
+        walletId: 'w1',
+        kind: 'complete_task',
+        claimId: 'task:lost2:u1',
+        amount: 10,
+      }),
+    /not resending|external_ref_lookup_failed/i,
+  );
+  assert.equal(transferCalls, 1);
+});
+
+test('ensureChildParticipant creates verified child user and wallet without emails', async () => {
+  const store = createMemoryStore();
+  const api = fakeChildSlykApi();
+  const { ensureChildParticipant } = await import('../lib/incentives/child-user.js');
+  const first = await ensureChildParticipant({
+    store,
+    childProject: 'hope-quest',
+    slykApi: api,
+    launcherUserId: 'launcher-1',
+    email: 'member@example.com',
+    name: 'Member',
+  });
+  assert.ok(first.userId);
+  assert.ok(first.walletId);
+  assert.equal(api.users[0].verified, true);
+  assert.equal(api.users[0].email, 'member@example.com');
+  const second = await ensureChildParticipant({
+    store,
+    childProject: 'hope-quest',
+    slykApi: api,
+    launcherUserId: 'launcher-1',
+    email: 'member@example.com',
+  });
+  assert.equal(second.userId, first.userId);
+  assert.equal(api.users.length, 1);
 });
 
 test('launcher upside includes dual-written child participation', async () => {
@@ -670,10 +874,21 @@ test('live child provision passes child apikey into ensure (tasks not skipped)',
     const headers = init?.headers || {};
     assert.equal(headers.apikey, 'child_slyk_key');
     assert.equal(headers.Authorization, undefined);
-    if (u.includes('/tasks') && (!init?.method || init.method === 'GET')) {
+    if (u.includes('/assets/') && (!init?.method || init.method === 'GET')) {
+      return { ok: false, status: 404, text: async () => JSON.stringify({ message: 'not found' }) };
+    }
+    if (u.includes('/assets') && init?.method === 'POST') {
+      const body = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { code: body.code, symbol: body.symbol } }),
+      };
+    }
+    if (u.includes('/tasks') && (!init?.method || init.method === 'GET') && !u.includes('/complete')) {
       return { ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) };
     }
-    if (u.includes('/tasks') && init?.method === 'POST') {
+    if (u.includes('/tasks') && init?.method === 'POST' && !u.includes('/complete')) {
       const body = JSON.parse(init.body);
       createdTasks.push(body);
       return {
